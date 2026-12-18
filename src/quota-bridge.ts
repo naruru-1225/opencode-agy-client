@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
+  AgyQuotaCredentialConflictError,
   fetchAgyQuotaStructured,
   formatAgyQuotaBuckets,
   normalizeQuotaWindow,
@@ -35,23 +36,34 @@ interface QuotaV1Response {
   readonly entries: readonly QuotaV1PercentRow[];
 }
 
+interface QuotaRequestAuth {
+  readonly authMethod?: string;
+  readonly apiKey?: string;
+  readonly identity?: string;
+  readonly revision?: number;
+  readonly environmentFingerprint?: string;
+}
+
 interface AgyQuotaBridgeOptions {
   readonly getAgyVersion: () => string | undefined;
   readonly authMethod?: string;
   readonly getAuthMethod?: () => string | undefined;
-  readonly resolveAuth?: () => Promise<{ readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }>;
+  readonly resolveAuth?: () => Promise<QuotaRequestAuth | undefined>;
   readonly getQuotaPauseReason?: (authIdentity?: string) => string | undefined | Promise<string | undefined>;
   readonly onQuotaFetched?: (payload: {
     readonly entries: readonly QuotaV1PercentRow[];
     readonly text: string;
     readonly updatedAt: number;
-  }) => void | Promise<void>;
-  readonly onQuotaError?: (err: unknown) => void | Promise<void>;
+  }, auth?: QuotaRequestAuth) => void | Promise<void>;
+  readonly onQuotaError?: (err: unknown, auth?: QuotaRequestAuth) => void | Promise<void>;
   readonly cwd?: string;
+  readonly usageEnv?: NodeJS.ProcessEnv;
   readonly port?: number;
   readonly token?: string;
   readonly timeoutMs?: number;
   readonly cacheTtlMs?: number;
+  readonly failureCacheTtlMs?: number;
+  readonly usageRunner?: (args: readonly string[]) => Promise<string>;
 }
 
 export interface AgyQuotaBridgeHandle {
@@ -101,6 +113,14 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
   return { version: "quota-v1", entries };
 }
 
+function sameObservedQuotaAuth(a: QuotaRequestAuth, b: QuotaRequestAuth): boolean {
+  return a.authMethod === b.authMethod
+    && a.apiKey === b.apiKey
+    && a.identity === b.identity
+    && a.revision === b.revision
+    && a.environmentFingerprint === b.environmentFingerprint;
+}
+
 function listenOnce(server: Server, port: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => { server.off("listening", onListening); reject(err); };
@@ -132,12 +152,36 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   };
 
   let closed = false;
-  const fireCallback = <T>(cb: ((arg: T) => void | Promise<void>) | undefined, arg: T) => {
+  const fireCallback = <T>(cb: ((arg: T, auth?: QuotaRequestAuth) => void | Promise<void>) | undefined, arg: T, auth?: QuotaRequestAuth) => {
     if (typeof cb !== "function" || closed) return;
     void (async () => {
       if (closed) return;
-      try { await cb(arg); } catch {}
+      try { await cb(arg, auth); } catch {}
     })();
+  };
+
+  const readRequestAuth = async (): Promise<QuotaRequestAuth | undefined> => {
+    try {
+      const fallbackMethod = (typeof options.getAuthMethod === "function" ? options.getAuthMethod() : undefined) ?? options.authMethod;
+      if (typeof options.resolveAuth !== "function") return { authMethod: fallbackMethod };
+      const resolved = await options.resolveAuth();
+      if (!resolved || typeof resolved !== "object") return undefined;
+      return {
+        authMethod: resolved.authMethod ?? fallbackMethod,
+        ...(resolved.apiKey !== undefined ? { apiKey: resolved.apiKey } : {}),
+        ...(resolved.identity !== undefined ? { identity: resolved.identity } : {}),
+        ...(resolved.revision !== undefined ? { revision: resolved.revision } : {}),
+        ...(resolved.environmentFingerprint !== undefined ? { environmentFingerprint: resolved.environmentFingerprint } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const verifyRequestAuth = async (initial: QuotaRequestAuth): Promise<"same" | "changed" | "unavailable"> => {
+    const current = await readRequestAuth();
+    if (!current) return "unavailable";
+    return sameObservedQuotaAuth(initial, current) ? "same" : "changed";
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -156,18 +200,9 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       if (pathname !== "/quota") return send(404, { error: "Not found" });
       if (req.method !== "GET") return send(405, { error: "Method not allowed" });
 
-      const liveAuth = typeof options.getAuthMethod === "function" ? options.getAuthMethod() : undefined;
-      let authMethod = liveAuth ?? options.authMethod;
-      let apiKey: string | undefined;
-      let authIdentity: string | undefined;
-      if (typeof options.resolveAuth === "function") {
-        const resolved = await options.resolveAuth().catch(() => undefined);
-        if (resolved) {
-          authMethod = resolved.authMethod ?? authMethod;
-          apiKey = resolved.apiKey;
-          authIdentity = resolved.identity;
-        }
-      }
+      const requestAuth = await readRequestAuth();
+      if (!requestAuth) return send(503, { error: "Unable to resolve active authentication for quota request." });
+      const { authMethod, apiKey, identity: authIdentity } = requestAuth;
       if (typeof options.getQuotaPauseReason === "function") {
         let pauseReason: string | undefined;
         try {
@@ -179,21 +214,35 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
           return send(503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });
         }
       }
+      const beforeFetch = await verifyRequestAuth(requestAuth);
+      if (beforeFetch === "changed") return send(409, { error: "Authentication changed during the quota request; no quota was fetched." });
+      if (beforeFetch === "unavailable") return send(503, { error: "Unable to verify active authentication for quota request." });
       try {
         const snapshot = await fetchAgyQuotaStructured({
           authMethod,
           apiKey,
+          cacheEnabled: Boolean(apiKey),
           cwd: options.cwd,
           agyVersion: options.getAgyVersion(),
           timeoutMs: options.timeoutMs ?? 10_000,
           cacheTtlMs: options.cacheTtlMs ?? 60_000,
+          failureCacheTtlMs: options.failureCacheTtlMs,
+          env: options.usageEnv,
+          ...(options.usageRunner ? { usageRunner: options.usageRunner } : {}),
         });
+        const afterFetch = await verifyRequestAuth(requestAuth);
+        if (afterFetch === "changed") return send(409, { error: "Authentication changed during the quota request; the result was discarded." });
+        if (afterFetch === "unavailable") return send(503, { error: "Unable to verify active authentication after quota request." });
         if (snapshot.buckets.length === 0) return send(503, { error: "No quota buckets returned by agy usage" });
         const payload = toQuotaV1Payload(snapshot.buckets);
-        fireCallback(options.onQuotaFetched, { entries: payload.entries, text: formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
+        fireCallback(options.onQuotaFetched, { entries: payload.entries, text: formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() }, requestAuth);
         return send(200, payload);
       } catch (err) {
-        fireCallback(options.onQuotaError, err);
+        const afterFailure = await verifyRequestAuth(requestAuth);
+        if (afterFailure === "changed") return send(409, { error: "Authentication changed during the quota request; the result was discarded." });
+        if (afterFailure === "unavailable") return send(503, { error: "Unable to verify active authentication after quota request." });
+        if (err instanceof AgyQuotaCredentialConflictError) return send(409, { error: err.message });
+        fireCallback(options.onQuotaError, err, requestAuth);
         return send(502, { error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined) });
       }
     } catch {

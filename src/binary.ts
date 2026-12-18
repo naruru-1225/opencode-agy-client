@@ -12,6 +12,13 @@ export class AgyNotFoundError extends Error {
   }
 }
 
+export class AgyQuotaCredentialConflictError extends Error {
+  constructor() {
+    super("Quota fetch refused because API-key authentication has competing Google credentials in the child environment.");
+    this.name = "AgyQuotaCredentialConflictError";
+  }
+}
+
 export interface AgyBinaryDiagnostic { readonly path: string | null; readonly error: string | null; }
 export interface AgyQuotaBucket { readonly group: string; readonly window: string; readonly percentRemaining: number; readonly resetTimeIso?: string; }
 interface AgyQuotaSnapshot { readonly buckets: readonly AgyQuotaBucket[]; }
@@ -344,8 +351,15 @@ const agyQuotaCache = new Map<string, { expiresAtMs: number; snapshot: AgyQuotaS
 const agyQuotaLastSeen = new Map<string, { fetchedAtMs: number; snapshot: AgyQuotaSnapshot }>();
 const agyQuotaInFlight = new Map<string, Promise<AgyQuotaSnapshot>>();
 const agyQuotaFailureCache = new Map<string, { readonly expiresAtMs: number; readonly message: string }>();
+let agyQuotaCacheGeneration = 0;
 
-export function clearAgyQuotaCache(): void { agyQuotaCache.clear(); agyQuotaLastSeen.clear(); agyQuotaFailureCache.clear(); }
+export function clearAgyQuotaCache(): void {
+  agyQuotaCacheGeneration += 1;
+  agyQuotaCache.clear();
+  agyQuotaLastSeen.clear();
+  agyQuotaInFlight.clear();
+  agyQuotaFailureCache.clear();
+}
 
 export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
   if (error instanceof AgyNotFoundError) return false;
@@ -353,15 +367,26 @@ export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
   return /\bunknown (?:flag|option|argument)\b|\bunrecognized (?:flag|option|argument)\b|\bflag provided but not defined\b|\binvalid (?:flag|option)\b|--json\b[^\n]{0,40}\b(?:not (?:supported|recognized)|unsupported|unknown)\b/i.test(message);
 }
 
-const quotaKeyFp = (apiKey?: string, fp?: string) =>
-  typeof fp === "string" && fp.trim() ? fp.trim() : typeof apiKey === "string" && apiKey.trim() ? createHash("sha256").update(apiKey.trim()).digest("hex").slice(0, 16) : "";
+const quotaKeyFp = (apiKey?: string, fp?: string) => {
+  if (typeof apiKey === "string" && apiKey.trim()) return createHash("sha256").update(apiKey.trim()).digest("hex");
+  return typeof fp === "string" ? fp.trim() : "";
+};
+const quotaLastSeenKey = (binary: string, authMethod: string | undefined, fingerprint: string) =>
+  JSON.stringify([binary, authMethod ?? "", fingerprint]);
+const quotaFetchKey = (binary: string, authMethod: string | undefined, outputFormat: "json" | "tsv", fingerprint: string) =>
+  JSON.stringify([binary, authMethod ?? "", outputFormat, fingerprint]);
 
 export function getLastSeenAgyQuota(options?: {
-  readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string; readonly maxAgeMs?: number; readonly nowMs?: number;
+  readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string; readonly env?: NodeJS.ProcessEnv; readonly maxAgeMs?: number; readonly nowMs?: number;
 }) {
+  const env = options?.env ?? process.env;
+  if (findEnvValue(env, "GOOGLE_API_KEY", process.platform === "win32")?.trim()
+    || findEnvValue(env, "GOOGLE_APPLICATION_CREDENTIALS", process.platform === "win32")?.trim()) return undefined;
   let binary: string;
-  try { binary = resolveAgyBinary(process.env); } catch { return undefined; }
-  const key = `${binary}\0${options?.authMethod ?? ""}\0${quotaKeyFp(options?.apiKey, options?.apiKeyFingerprint)}`;
+  try { binary = resolveAgyBinary(env); } catch { return undefined; }
+  const fingerprint = quotaKeyFp(options?.apiKey, options?.apiKeyFingerprint);
+  if (!fingerprint) return undefined;
+  const key = quotaLastSeenKey(binary, options?.authMethod, fingerprint);
   const entry = agyQuotaLastSeen.get(key);
   if (!entry) return undefined;
   const ageMs = Math.max(0, (options?.nowMs ?? Date.now()) - entry.fetchedAtMs);
@@ -369,24 +394,44 @@ export function getLastSeenAgyQuota(options?: {
   return { snapshot: entry.snapshot, fetchedAtMs: entry.fetchedAtMs, ageMs };
 }
 
-/** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
+/** Fetches `agy usage`; cache/coalescing is limited to an explicit API key actually selected for the child. */
 export async function fetchAgyQuotaStructured(options?: {
-  readonly authMethod?: string; readonly apiKey?: string; readonly cwd?: string; readonly timeoutMs?: number;
+  readonly authMethod?: string; readonly apiKey?: string; readonly cacheEnabled?: boolean; readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly timeoutMs?: number;
   readonly agyVersion?: string; readonly cacheTtlMs?: number; readonly failureCacheTtlMs?: number;
   readonly usageRunner?: (args: readonly string[]) => Promise<string>; readonly nowMs?: () => number;
 }): Promise<AgyQuotaSnapshot> {
-  const binary = resolveAgyBinary(process.env), authMethod = options?.authMethod;
-  const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
-  const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS, failureTtlMs = options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS, nowMs = options?.nowMs ?? Date.now;
+  const sourceEnv = options?.env ?? process.env;
+  const binary = resolveAgyBinary(sourceEnv), authMethod = options?.authMethod;
+  const effectiveAuthMethod = resolveExplicitAcpAuthMethod(sourceEnv, authMethod, process.platform);
+  const env = buildAgySpawnEnv(sourceEnv, process.platform, authMethod, options?.apiKey);
+  const hasOtherGoogleCredential = Boolean(
+    findEnvValue(env, "GOOGLE_API_KEY", process.platform === "win32")?.trim()
+    || findEnvValue(env, "GOOGLE_APPLICATION_CREDENTIALS", process.platform === "win32")?.trim(),
+  );
+  const normalizedApiKey = typeof options?.apiKey === "string" ? options.apiKey.trim() : "";
+  const usesExplicitApiKey = Boolean(
+    normalizedApiKey
+    && effectiveAuthMethod === "gemini-api-key"
+    && findEnvValue(env, "GEMINI_API_KEY", process.platform === "win32")?.trim() === normalizedApiKey,
+  );
+  if (effectiveAuthMethod === "gemini-api-key" && hasOtherGoogleCredential) {
+    throw new AgyQuotaCredentialConflictError();
+  }
+  const cacheEnabled = options?.cacheEnabled !== false && usesExplicitApiKey;
+  const cacheGeneration = agyQuotaCacheGeneration;
+  const timeoutMs = options?.timeoutMs ?? 60_000, cacheTtlMs = cacheEnabled ? options?.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS : 0, failureTtlMs = cacheEnabled ? options?.failureCacheTtlMs ?? DEFAULT_FAILURE_TTL_MS : 0, nowMs = options?.nowMs ?? Date.now;
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
-  const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
+  const fp = quotaKeyFp(usesExplicitApiKey ? normalizedApiKey : undefined);
+  const cacheMethod = usesExplicitApiKey ? effectiveAuthMethod : authMethod;
+  const lastSeenKey = quotaLastSeenKey(binary, cacheMethod, fp);
+  const cacheKey = quotaFetchKey(binary, cacheMethod, tryJson ? "json" : "tsv", fp);
   const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey));
 
-  const cached = cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
+  const cached = cacheEnabled && cacheTtlMs > 0 ? agyQuotaCache.get(cacheKey) : undefined;
   if (cached) { if (cached.expiresAtMs > nowMs()) return cached.snapshot; agyQuotaCache.delete(cacheKey); }
-  const failed = agyQuotaFailureCache.get(cacheKey);
+  const failed = cacheEnabled ? agyQuotaFailureCache.get(cacheKey) : undefined;
   if (failed) { if (failed.expiresAtMs > nowMs()) throw new Error(failed.message); agyQuotaFailureCache.delete(cacheKey); }
-  const inFlight = agyQuotaInFlight.get(cacheKey);
+  const inFlight = cacheEnabled ? agyQuotaInFlight.get(cacheKey) : undefined;
   if (inFlight) return inFlight;
 
   const pending = (async (): Promise<AgyQuotaSnapshot> => {
@@ -397,16 +442,19 @@ export async function fetchAgyQuotaStructured(options?: {
         catch (err) { if (!shouldFallbackToPlainAgyUsage(err)) throw err; buckets = parseAgyUsageTsv(await runUsage(["usage"])); }
       } else buckets = parseAgyUsageTsv(await runUsage(["usage"]));
       const snapshot: AgyQuotaSnapshot = { buckets }, now = nowMs();
-      agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
-      agyQuotaFailureCache.delete(cacheKey);
-      if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
+      if (cacheEnabled && cacheGeneration === agyQuotaCacheGeneration) {
+        agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
+        agyQuotaFailureCache.delete(cacheKey);
+      }
+      if (cacheEnabled && cacheGeneration === agyQuotaCacheGeneration && cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
       return snapshot;
     } catch (err) {
-      if (!(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
+      if (cacheEnabled && cacheGeneration === agyQuotaCacheGeneration && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
       throw err;
     }
   })();
 
+  if (!cacheEnabled) return pending;
   agyQuotaInFlight.set(cacheKey, pending);
   try { return await pending; } finally { if (agyQuotaInFlight.get(cacheKey) === pending) agyQuotaInFlight.delete(cacheKey); }
 }

@@ -80,7 +80,6 @@ interface App {
   handle: AgyQuotaBridgeHandle;
   token: string;
   currentMode: string;
-  requestSeq: number;
   fetchedCallbacks: number;
   errorCallbacks: number;
   lateCallbacks: number;
@@ -309,7 +308,6 @@ const bridgeHost = host<App, Action, void, Snap>({
       handle: undefined as unknown as AgyQuotaBridgeHandle,
       token: VALID_TOKEN,
       currentMode: "successJson",
-      requestSeq: 0,
       fetchedCallbacks: 0,
       errorCallbacks: 0,
       lateCallbacks: 0,
@@ -328,13 +326,15 @@ const bridgeHost = host<App, Action, void, Snap>({
         getAgyVersion: () => "1.6.0",
         resolveAuth: async () => ({
           authMethod: "gemini-api-key",
-          apiKey: "fakemode=" + app.currentMode + ";req=" + ++app.requestSeq,
+          apiKey: "fakemode=" + app.currentMode,
         }),
         token: VALID_TOKEN,
         port: 0,
         cwd: tempDir,
         timeoutMs: TIMEOUT_MS,
         cacheTtlMs: 0,
+        failureCacheTtlMs: 0,
+        usageEnv: { AGY_BIN: agyBin },
         onQuotaFetched: (payload) => {
           app.fetchedCallbacks += 1;
           if (app.closed) app.lateCallbacks += 1;

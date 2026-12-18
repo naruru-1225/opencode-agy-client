@@ -66,6 +66,7 @@ import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import {
+  AgyQuotaCredentialConflictError,
   AgyNotFoundError,
   buildAgySpawnEnv,
   clearAgyQuotaCache,
@@ -4173,6 +4174,8 @@ describe("catalog and health probe", () => {
   function makeProbeHarness(options?: {
     readonly directory?: string;
     readonly hasConnection?: boolean;
+    readonly activeThrows?: boolean;
+    readonly resolveThrows?: boolean;
     readonly authMethod?: "oauth-personal" | "oauth-business" | "agent-platform" | "key";
     readonly apiKey?: string;
     readonly binaryPath?: string | null;
@@ -4208,12 +4211,16 @@ describe("catalog and health probe", () => {
       },
       integration: {
         connection: {
-          active: async () =>
-            hasConnection ? { id: connId, ...(connType ? { type: connType } : {}), label: authMethod } : undefined,
-          resolve: async () =>
-            authMethod === "key"
+          active: async () => {
+            if (options?.activeThrows) throw new Error("connection lookup failed");
+            return hasConnection ? { id: connId, ...(connType ? { type: connType } : {}), label: authMethod } : undefined;
+          },
+          resolve: async () => {
+            if (options?.resolveThrows) throw new Error("credential lookup failed");
+            return authMethod === "key"
               ? { credential: { type: "key", key: apiKey } }
-              : { credential: { type: "external", methodID: authMethod } },
+              : { credential: { type: "external", methodID: authMethod } };
+          },
           status: async (input: any) => {
             publishedStatuses.push({ connection: input.connection, status: input.status });
           },
@@ -4355,6 +4362,24 @@ describe("catalog and health probe", () => {
     }
   });
 
+  test("quota-grade auth resolution rejects connection lookup errors without changing legacy fallback resolution", async () => {
+    const activeFailure = makeProbeHarness({ activeThrows: true });
+    try {
+      expect((await activeFailure.bridge.resolveAuth()).source).toBe("cached-login");
+      await expect(activeFailure.bridge.resolveAuth({ strict: true })).rejects.toThrow("Unable to resolve the active Antigravity integration connection");
+    } finally {
+      await activeFailure.bridge.disposeAll({ allowHandover: false });
+    }
+
+    const credentialFailure = makeProbeHarness({ resolveThrows: true });
+    try {
+      expect((await credentialFailure.bridge.resolveAuth()).source).toBe("cached-login");
+      await expect(credentialFailure.bridge.resolveAuth({ strict: true })).rejects.toThrow("Unable to resolve the active Antigravity integration credential");
+    } finally {
+      await credentialFailure.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
   test("skips startup probe when catalog was already hydrated from storage", async () => {
     let probeCalls = 0;
     const h = makeProbeHarness({
@@ -4414,17 +4439,22 @@ describe("catalog and health probe", () => {
     });
     try {
       await h.bridge.hydrateCatalog();
-      await h.bridge.resolveAuth();
+      const initialAuth = await h.bridge.resolveAuth();
+      const initialRevision = h.bridge.getQuotaAuthRevision();
+      expect(await h.bridge.isQuotaAuthCurrent(initialAuth)).toBe(true);
       expect(h.bridge.hasHydratedCatalog()).toBe(true);
 
       // Credential events for other integrations are ignored.
       expect(await h.bridge.handleCredentialChanged("anthropic")).toBe(false);
+      expect(h.bridge.getQuotaAuthRevision()).toBe(initialRevision);
       await h.bridge.waitForCatalogProbe();
       expect(probedMethods).toEqual([]);
 
       // Explicit /connect switch for agy-client probes even though catalog was already hydrated.
       h.setConnection({ authMethod: "oauth-business" });
       expect(await h.bridge.handleCredentialChanged("agy-client")).toBe(true);
+      expect(h.bridge.getQuotaAuthRevision()).toBeGreaterThan(initialRevision);
+      expect(await h.bridge.isQuotaAuthCurrent(initialAuth)).toBe(false);
       await h.bridge.waitForCatalogProbe();
       expect(probedMethods).toEqual(["oauth-business"]);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(true);
@@ -9846,6 +9876,7 @@ const jsonUsage = (group: string) =>
   });
 
 describe("binary quota cache", () => {
+  const safeQuotaEnv = { AGY_BIN: process.execPath };
   let prevAgyBin: string | undefined;
   beforeEach(() => {
     prevAgyBin = process.env.AGY_BIN;
@@ -9861,7 +9892,7 @@ describe("binary quota cache", () => {
   test("caches successes and failures until TTL expiry and never caches AgyNotFoundError", async () => {
     let now = 1_000_000;
     let calls = 0;
-    const base = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now };
+    const base = { authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, agyVersion: "1.6.0", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now };
     const runner = async () => {
       calls += 1;
       return jsonUsage("Gemini");
@@ -9900,7 +9931,7 @@ describe("binary quota cache", () => {
     expect(notFoundCalls).toBe(2);
   });
 
-  test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
+  test("coalesces only requests with the same effective explicit API-key credential", async () => {
     let now = 2_000_000;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -9912,7 +9943,7 @@ describe("binary quota cache", () => {
       await gate;
       return jsonUsage("Gemini");
     };
-    const coalescedBase = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 5000, nowMs: () => now, usageRunner: coalescedRunner };
+    const coalescedBase = { authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, agyVersion: "1.6.0", cacheTtlMs: 5000, nowMs: () => now, usageRunner: coalescedRunner };
     const p1 = fetchAgyQuotaStructured(coalescedBase);
     const p2 = fetchAgyQuotaStructured(coalescedBase);
     release();
@@ -9924,20 +9955,167 @@ describe("binary quota cache", () => {
     let seq = 0;
     const isolatedRunner = async () => jsonUsage(`Gemini #${++seq}`);
     const isolatedBase = { ...coalescedBase, usageRunner: isolatedRunner };
-    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" });
-    expect(await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" })).toBe(authA);
-    const authB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "gemini-api-key", apiKey: "alpha-key" });
-    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "beta-key" });
-    expect(seq).toBe(3);
+    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "alpha-key" });
+    expect(await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "alpha-key" })).toBe(authA);
+    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "beta-key" });
+    expect(seq).toBe(2);
     expect(authA.buckets[0].group).toBe("Gemini #1");
-    expect(authB.buckets[0].group).toBe("Gemini #2");
-    expect(keyB.buckets[0].group).toBe("Gemini #3");
+    expect(keyB.buckets[0].group).toBe("Gemini #2");
     const lastSeen = (authMethod: string, apiKey: string) =>
-      getLastSeenAgyQuota({ authMethod, apiKey, nowMs: now, maxAgeMs: 1000 })?.snapshot;
-    expect(lastSeen("oauth-personal", "alpha-key")).toBe(authA);
-    expect(lastSeen("gemini-api-key", "alpha-key")).toBe(authB);
-    expect(lastSeen("oauth-personal", "beta-key")).toBe(keyB);
-    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKeyFingerprint: "other-fp", nowMs: now, maxAgeMs: 1000 })).toBeUndefined();
+      getLastSeenAgyQuota({ authMethod, apiKey, env: safeQuotaEnv, nowMs: now, maxAgeMs: 1000 })?.snapshot;
+    expect(lastSeen("gemini-api-key", "alpha-key")).toBe(authA);
+    expect(lastSeen("gemini-api-key", "beta-key")).toBe(keyB);
+    expect(getLastSeenAgyQuota({ authMethod: "gemini-api-key", apiKeyFingerprint: "other-fp", env: safeQuotaEnv, nowMs: now, maxAgeMs: 1000 })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "gemini-api-key", env: safeQuotaEnv, nowMs: now, maxAgeMs: 1000 })).toBeUndefined();
+  });
+
+  test("does not cache, coalesce, or retain last-seen quota without an explicit API key", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const options: any = {
+      authMethod: "oauth-personal",
+      authIdentity: "connection-id-is-not-a-principal",
+      cacheEnabled: true,
+      cacheTtlMs: 5000,
+      agyVersion: "1.6.0",
+      usageRunner: async () => { calls += 1; await gate; return jsonUsage(`OAuth #${calls}`); },
+    };
+    const first = fetchAgyQuotaStructured(options);
+    const second = fetchAgyQuotaStructured(options);
+    expect(calls).toBe(2);
+    release();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).not.toBe(secondResult);
+    expect(calls).toBe(2);
+    await fetchAgyQuotaStructured(options);
+    expect(calls).toBe(3);
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal" })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", authIdentity: "connection-id-is-not-a-principal" } as any)).toBeUndefined();
+  });
+
+  test("does not key quota cache by an API key that the selected auth method does not inject", async () => {
+    let calls = 0;
+    const options = {
+      authMethod: "oauth-personal",
+      apiKey: "unused-by-oauth-method",
+      cacheEnabled: true,
+      env: safeQuotaEnv,
+      agyVersion: "1.6.0",
+      usageRunner: async () => jsonUsage(`OAuth method #${++calls}`),
+    };
+    const first = await fetchAgyQuotaStructured(options);
+    const second = await fetchAgyQuotaStructured(options);
+    expect(calls).toBe(2);
+    expect(first).not.toBe(second);
+    expect(getLastSeenAgyQuota({ authMethod: options.authMethod, apiKey: options.apiKey, env: safeQuotaEnv })).toBeUndefined();
+  });
+
+  test("refuses explicit-key quota fetches with conflicting Google credentials but preserves OAuth and Vertex paths", async () => {
+    let calls = 0;
+    const cleanEnv = { AGY_BIN: process.execPath };
+    const keyOptions = {
+      authMethod: "gemini-api-key",
+      apiKey: "connected-test-credential",
+      agyVersion: "1.6.0",
+      env: cleanEnv,
+      usageRunner: async () => jsonUsage(`Credential poll #${++calls}`),
+    };
+    for (const [name, fakeValue] of [
+      ["GOOGLE_API_KEY", "mock-ambient-google-key"],
+      ["GOOGLE_APPLICATION_CREDENTIALS", "C:\\mock\\credential-file.json"],
+    ] as const) {
+      const error = await fetchAgyQuotaStructured({ ...keyOptions, env: { ...cleanEnv, [name]: fakeValue } }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(AgyQuotaCredentialConflictError);
+      expect(error instanceof Error ? error.message : "").not.toContain(fakeValue);
+      expect(calls).toBe(0);
+      expect(getLastSeenAgyQuota({ authMethod: keyOptions.authMethod, apiKey: keyOptions.apiKey, env: { ...cleanEnv, [name]: fakeValue } })).toBeUndefined();
+    }
+
+    const keyPath = await fetchAgyQuotaStructured(keyOptions);
+    expect(keyPath.buckets[0]?.group).toBe("Credential poll #1");
+    expect(calls).toBe(1);
+
+    const ambientKeyEnv = {
+      ...cleanEnv,
+      GEMINI_API_KEY: "mock-gemini-environment-key",
+    };
+    let ambientCalls = 0;
+    for (const [name, fakeValue] of [
+      ["GOOGLE_API_KEY", "mock-ambient-google-key"],
+      ["GOOGLE_APPLICATION_CREDENTIALS", "C:\\mock\\credential-file.json"],
+    ] as const) {
+      const ambientConflict = await fetchAgyQuotaStructured({
+        authMethod: "gemini-api-key",
+        env: { ...ambientKeyEnv, [name]: fakeValue },
+        agyVersion: "1.6.0",
+        usageRunner: async () => { ambientCalls += 1; return jsonUsage("must not be fetched"); },
+      }).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(ambientConflict).toBeInstanceOf(AgyQuotaCredentialConflictError);
+      expect(ambientConflict instanceof Error ? ambientConflict.message : "").not.toContain("mock-gemini-environment-key");
+      expect(ambientConflict instanceof Error ? ambientConflict.message : "").not.toContain(fakeValue);
+      expect(ambientCalls).toBe(0);
+    }
+
+    const ambiguousEnv = {
+      ...ambientKeyEnv,
+      GOOGLE_API_KEY: "mock-ambient-google-key",
+      GOOGLE_APPLICATION_CREDENTIALS: "C:\\mock\\credential-file.json",
+    };
+
+    const geminiEnvironmentOnly = await fetchAgyQuotaStructured({
+      authMethod: "gemini-api-key",
+      env: { ...cleanEnv, GEMINI_API_KEY: "mock-gemini-environment-key" },
+      agyVersion: "1.6.0",
+      usageRunner: async () => { ambientCalls += 1; return jsonUsage("Gemini environment path"); },
+    });
+    expect(geminiEnvironmentOnly.buckets[0]?.group).toBe("Gemini environment path");
+    expect(ambientCalls).toBe(1);
+
+    const oauth = await fetchAgyQuotaStructured({
+      authMethod: "oauth-personal",
+      env: ambiguousEnv,
+      agyVersion: "1.6.0",
+      usageRunner: async () => jsonUsage("OAuth path"),
+    });
+    const vertex = await fetchAgyQuotaStructured({
+      authMethod: "agent-platform",
+      env: ambiguousEnv,
+      agyVersion: "1.6.0",
+      usageRunner: async () => jsonUsage("Vertex path"),
+    });
+    expect(oauth.buckets[0]?.group).toBe("OAuth path");
+    expect(vertex.buckets[0]?.group).toBe("Vertex path");
+    expect(calls).toBe(1);
+    expect(ambientCalls).toBe(1);
+    clearAgyQuotaCache();
+  });
+
+  test("clearing quota caches prevents an older in-flight result from repopulating last-seen data", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const options = {
+      authMethod: "gemini-api-key",
+      apiKey: "key-that-is-being-switched",
+      env: safeQuotaEnv,
+      agyVersion: "1.6.0",
+      usageRunner: async () => { calls += 1; await gate; return jsonUsage("Old credential"); },
+    };
+    const pending = fetchAgyQuotaStructured(options);
+    expect(calls).toBe(1);
+    clearAgyQuotaCache();
+    release();
+    await pending;
+    expect(getLastSeenAgyQuota({ authMethod: options.authMethod, apiKey: options.apiKey, env: safeQuotaEnv })).toBeUndefined();
+    await fetchAgyQuotaStructured({ ...options, usageRunner: async () => { calls += 1; return jsonUsage("Current credential"); } });
+    expect(calls).toBe(2);
   });
 
   test("falls back from --json to plain TSV on unsupported flag errors", async () => {
@@ -9954,12 +10132,12 @@ describe("binary quota cache", () => {
 
   test("getLastSeenAgyQuota honors maxAgeMs and evicts stale entries", async () => {
     const now = 3_000_000;
-    await fetchAgyQuotaStructured({ authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", usageRunner: async () => jsonUsage("Gemini"), nowMs: () => now });
-    const fresh = getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1000, maxAgeMs: 1000 });
+    await fetchAgyQuotaStructured({ authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, agyVersion: "1.6.0", usageRunner: async () => jsonUsage("Gemini"), nowMs: () => now });
+    const fresh = getLastSeenAgyQuota({ authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, nowMs: now + 1000, maxAgeMs: 1000 });
     expect(fresh?.fetchedAtMs).toBe(now);
     expect(fresh?.ageMs).toBe(1000);
-    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 1001, maxAgeMs: 1000 })).toBeUndefined();
-    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 500, maxAgeMs: 1000 })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, nowMs: now + 1001, maxAgeMs: 1000 })).toBeUndefined();
+    expect(getLastSeenAgyQuota({ authMethod: "gemini-api-key", apiKey: "alpha-key", env: safeQuotaEnv, nowMs: now + 500, maxAgeMs: 1000 })).toBeUndefined();
   });
 });
 

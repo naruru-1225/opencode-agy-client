@@ -874,8 +874,6 @@ describe("agy usage quota fetch fallbacks", () => {
 
   test("failed usage polls are negatively cached and cleared by clearAgyQuotaCache", async () => {
     const { fetchAgyQuotaStructured } = await import("../src/binary.js");
-    const previousAgyBin = process.env.AGY_BIN;
-    process.env.AGY_BIN = process.execPath;
     let spawns = 0;
     const usageRunner = async (args: readonly string[]): Promise<string> => {
       spawns += 1;
@@ -884,18 +882,17 @@ describe("agy usage quota fetch fallbacks", () => {
     };
     try {
       clearAgyQuotaCache();
-      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      const auth = { authMethod: "gemini-api-key", apiKey: "quota-cache-test-key", env: { AGY_BIN: process.execPath } };
+      await expect(fetchAgyQuotaStructured({ ...auth, usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
       expect(spawns).toBe(1);
       // A sequential poll within the negative TTL must not spawn again.
-      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      await expect(fetchAgyQuotaStructured({ ...auth, usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
       expect(spawns).toBe(1);
       clearAgyQuotaCache();
-      await expect(fetchAgyQuotaStructured({ usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+      await expect(fetchAgyQuotaStructured({ ...auth, usageRunner })).rejects.toThrow(/RESOURCE_EXHAUSTED/);
       expect(spawns).toBe(2);
     } finally {
       clearAgyQuotaCache();
-      if (previousAgyBin === undefined) delete process.env.AGY_BIN;
-      else process.env.AGY_BIN = previousAgyBin;
     }
   });
 });

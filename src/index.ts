@@ -142,11 +142,13 @@ export default Plugin.define({
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: { readonly events: { readonly emit: (...args: any[]) => Promise<void> }; readonly dispose: () => Promise<void> } | undefined;
-    const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
-      rpcRegistration?.events.emit("quota_updated", {
-        count: entries.length, text, updatedAt,
-        entries: entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) })),
-      }).catch(() => {}) ?? Promise.resolve();
+    const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now(), expectedAuthRevision?: number) =>
+      expectedAuthRevision !== undefined && expectedAuthRevision !== bridge.getQuotaAuthRevision()
+        ? Promise.resolve()
+        : rpcRegistration?.events.emit("quota_updated", {
+          count: entries.length, text, updatedAt,
+          entries: entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) })),
+        }).catch(() => {}) ?? Promise.resolve();
 
     const bridgeConfig = () => ({
       authMethod: effectiveSettings.authMethod || undefined,
@@ -194,10 +196,25 @@ export default Plugin.define({
           getAgyVersion: () => bridge.getAgyVersion(),
           authMethod: effectiveSettings.authMethod || undefined,
           getAuthMethod: () => effectiveSettings.authMethod || undefined,
-          resolveAuth: async () => { const a = await bridge.resolveAuth(); return { authMethod: a.method, apiKey: a.apiKey, identity: a.identity }; },
+          resolveAuth: async () => {
+            const a = await bridge.resolveAuth({ strict: true });
+            return {
+              authMethod: a.method,
+              apiKey: a.apiKey,
+              identity: a.identity,
+              revision: a.revision,
+              environmentFingerprint: a.environmentFingerprint,
+            };
+          },
           getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
-          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
-          onQuotaError: async (err) => { const a = await bridge.resolveAuth().catch(() => undefined); bridge.recordUsageFailure(err, { authMethod: a?.method ?? (effectiveSettings.authMethod || undefined), apiKey: a?.apiKey }); },
+          onQuotaFetched: ({ entries, text, updatedAt }, auth) => {
+            if (auth?.revision !== undefined && auth.revision !== bridge.getQuotaAuthRevision()) return;
+            return emitQuotaUpdated(entries, text, updatedAt, auth?.revision);
+          },
+          onQuotaError: (err, auth) => {
+            if (auth?.revision !== undefined && auth.revision !== bridge.getQuotaAuthRevision()) return;
+            bridge.recordUsageFailure(err, { authMethod: auth?.authMethod, apiKey: auth?.apiKey, identity: auth?.identity });
+          },
           port: desiredPort, token: desiredTok,
         });
         if (stopped) { await handle.close().catch(() => {}); return; }
@@ -310,18 +327,22 @@ export default Plugin.define({
     } catch {}
 
     const fetchAndBroadcastQuota = async (options?: { readonly timeoutMs?: number }) => {
-      const auth = await bridge.resolveAuth().catch(() => undefined);
+      const auth = await bridge.resolveAuth({ strict: true }).catch(() => undefined);
+      if (!auth) return { ok: false as const, blocked: false as const, message: "Unable to resolve active authentication for quota request." };
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
       if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
+      if (!await bridge.isQuotaAuthCurrent(auth)) return { ok: false as const, blocked: false as const, message: "Authentication changed before the quota request; no quota was fetched." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       try {
-        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth?.apiKey, agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        const snap = await fetchAgyQuotaStructured({ authMethod, apiKey: auth.apiKey, cacheEnabled: Boolean(auth.apiKey), agyVersion: bridge.getAgyVersion(), ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) });
+        if (!await bridge.isQuotaAuthCurrent(auth)) return { ok: false as const, blocked: false as const, message: "Authentication changed during the quota request; the result was discarded." };
         const text = formatAgyQuotaBuckets(snap.buckets);
         const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
-        await emitQuotaUpdated(entries, text);
+        await emitQuotaUpdated(entries, text, Date.now(), auth.revision);
         return { ok: true as const, text, entries };
       } catch (err) {
-        const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth?.apiKey });
+        if (!await bridge.isQuotaAuthCurrent(auth)) return { ok: false as const, blocked: false as const, message: "Authentication changed during the quota request; the result was discarded." };
+        const b = bridge.recordUsageFailure(err, { authMethod, apiKey: auth.apiKey, identity: auth.identity });
         return { ok: false as const, blocked: false as const, block: b, message: scrubSecrets(err instanceof Error ? err.message : String(err), auth?.apiKey ? [auth.apiKey] : undefined) };
       }
     };
@@ -434,7 +455,7 @@ export default Plugin.define({
         },
         quota: async (_input: any, rpcCtx: any) => {
           const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
-          if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block.kind, ...(r.block.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
+          if (!r.ok) return rpcCtx.error("quota_failed", r.message, { message: r.message, kind: r.block?.kind ?? "none", ...(r.block?.untilMs !== undefined ? { untilMs: r.block.untilMs } : {}) });
           return { text: r.text, entries: r.entries };
         },
         reset: async (input: any) => {

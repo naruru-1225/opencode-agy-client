@@ -9,7 +9,7 @@ import {
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
+import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
@@ -58,6 +58,7 @@ export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permi
 interface ResolvedBridgeAuth {
   readonly method?: string; readonly source: "connection" | "option" | "environment" | "cached-login";
   readonly apiKey?: string; readonly identity: string; readonly connection?: any; readonly connectionLabel?: string; readonly warning?: string;
+  readonly revision: number; readonly environmentFingerprint: string;
 }
 interface AgyProbeResult { readonly agentVersion?: string; readonly models?: unknown; readonly configOptions?: unknown; }
 interface AgyProbeInput { readonly cwd: string; readonly auth: ResolvedBridgeAuth; readonly binaryPath: string; readonly signal: AbortSignal; }
@@ -590,6 +591,9 @@ const connectionKey = (conn: unknown) => {
   return parts.some(Boolean) ? parts.join("|") : "";
 };
 const catalogConnStorageKey = (key: string) => `${KEY_PREFIX.catalogConn}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+const AUTH_ENV_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_REGION"] as const;
+const authEnvironmentFingerprint = () =>
+  createHash("sha256").update(JSON.stringify(AUTH_ENV_KEYS.map((key) => [key, process.env[key] ?? ""]))).digest("hex");
 
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
@@ -598,6 +602,7 @@ export class AgySessionBridge {
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
   private lastEmittedBlockKey = "none||";
   private lastAuthIdentity?: string;
+  private authRevision = 0;
   private cooldownLoadPromise?: Promise<void>;
   private disposed = false;
   private activeProcs = new Set<AcpProcess>();
@@ -615,7 +620,7 @@ export class AgySessionBridge {
   private startupWarnings: Array<{ readonly category: string; readonly message: string }> = [];
   private forwardedMcpNames: string[] = [];
   private lastKnownCommandCount?: number;
-  private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string };
+  private lastAuthSummary?: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string; readonly identity?: string };
   private activeSourceConnection: unknown = undefined;
   private lastKnownAgyVersion?: string;
   private probedThoughtLevels = new Map<string, readonly string[]>();
@@ -707,7 +712,11 @@ export class AgySessionBridge {
   }
 
   async updateRuntimeConfig(next: { readonly authMethod?: string; readonly codeMode?: CodeModeOptions; readonly mcpForward?: McpForwardOptions; readonly skills?: boolean; readonly worktrees?: boolean }): Promise<void> {
-    if (this.bridgeOptions.authMethod !== next.authMethod) this.lastAuthSummary = undefined;
+    if (this.bridgeOptions.authMethod !== next.authMethod) {
+      this.authRevision += 1;
+      clearAgyQuotaCache();
+      this.lastAuthSummary = undefined;
+    }
     if (JSON.stringify(this.bridgeOptions.mcpForward ?? null) !== JSON.stringify(next.mcpForward ?? null)) this.forwardedMcpNames = [];
     this.bridgeOptions = { ...this.bridgeOptions, ...next };
     this.codeModeEnabled = normalizeCodeModeOptions(next.codeMode).enabled;
@@ -788,31 +797,50 @@ export class AgySessionBridge {
   getPricingProviderId = (): "google" | "google-vertex" | undefined =>
     this.lastAuthSummary?.method === "gemini-api-key" ? "google" : this.lastAuthSummary?.method === "agent-platform" ? "google-vertex" : undefined;
 
-  async resolveAuth(): Promise<ResolvedBridgeAuth> {
+  async resolveAuth(options?: { readonly strict?: boolean }): Promise<ResolvedBridgeAuth> {
     let conn: any;
-    try { conn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); } catch {}
+    try { conn = await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID); }
+    catch { if (options?.strict) throw new Error("Unable to resolve the active Antigravity integration connection."); }
     if (conn) {
       let cred: any;
-      try { const res: any = await this.ctx.integration?.connection?.resolve?.(conn); cred = res?.credential ?? res; } catch {}
+      try { const res: any = await this.ctx.integration?.connection?.resolve?.(conn); cred = res?.credential ?? res; }
+      catch { if (options?.strict) throw new Error("Unable to resolve the active Antigravity integration credential."); }
       const label = typeof conn?.label === "string" && conn.label.trim() ? conn.label.trim() : undefined;
       if (cred?.type === "key" && typeof cred.key === "string" && cred.key.trim()) {
-        const key = cred.key.trim(), fp = createHash("sha256").update(key).digest("hex").slice(0, 16), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp}`;
+        const key = cred.key.trim(), fp = createHash("sha256").update(key).digest("hex"), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp.slice(0, 16)}`;
         this.lastAuthIdentity = identity; this.activeSourceConnection = conn;
-        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, ...(label ? { connectionLabel: label } : {}) };
-        return { method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) };
+        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, identity, ...(label ? { connectionLabel: label } : {}) };
+        return { method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, revision: this.authRevision, environmentFingerprint: authEnvironmentFingerprint(), ...(label ? { connectionLabel: label } : {}) };
       }
       if (cred?.type === "external" && typeof cred.methodID === "string" && isKnownAcpAuthMethod(cred.methodID)) {
         const identity = `conn:${String(conn.id ?? conn.name ?? cred.methodID)}:${cred.methodID}`;
         this.lastAuthIdentity = identity; this.activeSourceConnection = conn;
-        this.lastAuthSummary = { method: cred.methodID, source: "connection", ...(label ? { connectionLabel: label } : {}) };
-        return { method: cred.methodID, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) };
+        this.lastAuthSummary = { method: cred.methodID, source: "connection", identity, ...(label ? { connectionLabel: label } : {}) };
+        return { method: cred.methodID, source: "connection", identity, connection: conn, revision: this.authRevision, environmentFingerprint: authEnvironmentFingerprint(), ...(label ? { connectionLabel: label } : {}) };
       }
+      if (options?.strict) throw new Error("The active Antigravity integration credential is not supported.");
     }
     this.activeSourceConnection = undefined;
     const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod), identity = `${d.source}:${d.method ?? "cached"}`;
     this.lastAuthIdentity = identity;
-    this.lastAuthSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) };
-    return { ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) };
+    this.lastAuthSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) };
+    return { ...(d.method ? { method: d.method } : {}), source: d.source, identity, revision: this.authRevision, environmentFingerprint: authEnvironmentFingerprint(), ...(d.warning ? { warning: d.warning } : {}) };
+  }
+
+  getQuotaAuthRevision = () => this.authRevision;
+
+  async isQuotaAuthCurrent(snapshot: ResolvedBridgeAuth): Promise<boolean> {
+    if (this.disposed || snapshot.revision !== this.authRevision) return false;
+    let current: ResolvedBridgeAuth;
+    try { current = await this.resolveAuth({ strict: true }); } catch { return false; }
+    return !this.disposed
+      && snapshot.revision === this.authRevision
+      && current.revision === snapshot.revision
+      && current.method === snapshot.method
+      && current.source === snapshot.source
+      && current.identity === snapshot.identity
+      && current.apiKey === snapshot.apiKey
+      && current.environmentFingerprint === snapshot.environmentFingerprint;
   }
 
   async publishConnectionStatus(problem?: { readonly message: string; readonly url?: string }, secrets?: readonly string[]): Promise<void> {
@@ -843,6 +871,8 @@ export class AgySessionBridge {
 
   async handleCredentialChanged(integrationID?: string): Promise<boolean> {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
+    this.authRevision += 1;
+    clearAgyQuotaCache();
     const prevId = this.lastAuthIdentity, prevKey = this.activeConnectionKey(), hadBlock = this.getGlobalBlockState(prevId).kind !== "none";
     const auth = await this.resolveAuth();
     this.tosDisabledState = undefined;
@@ -1205,10 +1235,12 @@ export class AgySessionBridge {
 
     let authSummary = this.lastAuthSummary;
     if (!authSummary) {
-      try { const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod); authSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) }; }
+      try { const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod); authSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, identity: `${d.source}:${d.method ?? "cached"}`, ...(d.warning ? { warning: d.warning } : {}) }; }
       catch { authSummary = { source: "cached-login" }; }
     }
-    const lastQuota = getLastSeenAgyQuota({ authMethod: authSummary.method ?? this.bridgeOptions.authMethod, apiKeyFingerprint: authSummary.apiKeyFingerprint, nowMs: now });
+    const lastQuota = authSummary.method === "gemini-api-key" && authSummary.source === "connection" && authSummary.apiKeyFingerprint
+      ? getLastSeenAgyQuota({ authMethod: authSummary.method, apiKeyFingerprint: authSummary.apiKeyFingerprint, nowMs: now })
+      : undefined;
     const cachedQuota = lastQuota && lastQuota.snapshot.buckets.length > 0 ? { buckets: lastQuota.snapshot.buckets, ageMs: lastQuota.ageMs } : undefined;
     const qInfo = this.quotaBridgeInfo, target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
     let session: AgyStatusSnapshot["session"];
@@ -1317,13 +1349,13 @@ export class AgySessionBridge {
   async checkGlobalBlockState(identity?: string) { await this.loadPersistedCooldown(); return this.getGlobalBlockState(identity); }
   getGlobalBlockReason = (identity?: string) => this.getGlobalBlockState(identity).message;
   async checkGlobalBlockReason(identity?: string) { return (await this.checkGlobalBlockState(identity)).message; }
-  recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string }) =>
-    this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined });
+  recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }) =>
+    this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", identity: auth?.identity, secrets: auth?.apiKey ? [auth.apiKey] : undefined });
 
-  private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[] }): AgyBlockState {
+  private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly identity?: string; readonly secrets?: readonly string[] }): AgyBlockState {
     const text = scrubSecrets(errorText ?? "", options?.secrets).trim();
     if (this.disposed || !text) return this.getGlobalBlockState();
-    if (isTosDisabledError(text)) { this.latchTosDisabled(this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
+    if (isTosDisabledError(text)) { this.latchTosDisabled(options?.identity ?? this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
     else if (isGlobalBreakerError(text)) this.tripCircuitBreaker(text, "global");
     else if (isQuotaFailureError(text)) this.tripCircuitBreaker(text, options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? ""), classifyQuotaError(text));
     else return this.getGlobalBlockState();

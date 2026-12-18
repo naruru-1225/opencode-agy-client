@@ -1450,8 +1450,147 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
         currentMethod = "gemini-api-key";
         const second = await fetch(handle.url, authorize());
         expect(second.status).toBe(502);
-        expect(getterCalls).toEqual(["oauth-personal", "gemini-api-key"]);
+        expect(getterCalls).toEqual([
+          "oauth-personal", "oauth-personal", "oauth-personal",
+          "gemini-api-key", "gemini-api-key", "gemini-api-key",
+        ]);
       });
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("returns 503 and never runs quota when strict auth resolution fails", async () => {
+    let usageCalls = 0;
+    const errors: unknown[] = [];
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => "1.6.0",
+      resolveAuth: async () => { throw new Error("private resolver detail"); },
+      onQuotaError: (err) => { errors.push(err); },
+      usageRunner: async () => { usageCalls += 1; return ""; },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      const body = (await res.json()) as { error?: string };
+      expect(res.status).toBe(503);
+      expect(body.error).toContain("Unable to resolve active authentication");
+      expect(body.error).not.toContain("private resolver detail");
+      expect(usageCalls).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("refuses Bridge quota fetch when GEMINI_API_KEY and competing credentials are ambient", async () => {
+    let usageCalls = 0;
+    const fetched: unknown[] = [], errors: unknown[] = [];
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => "1.6.0",
+      resolveAuth: async () => ({
+        authMethod: "gemini-api-key",
+        identity: "connection-not-principal",
+        revision: 3,
+        environmentFingerprint: "test-env",
+      }),
+      onQuotaFetched: (payload) => { fetched.push(payload); },
+      onQuotaError: (err) => { errors.push(err); },
+      usageRunner: async () => { usageCalls += 1; return ""; },
+      usageEnv: {
+        AGY_BIN: process.execPath,
+        GEMINI_API_KEY: "mock-gemini-environment-key",
+        GOOGLE_API_KEY: "mock-ambient-google-key",
+        GOOGLE_APPLICATION_CREDENTIALS: "C:\\mock\\credential-file.json",
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      const body = (await res.json()) as { error?: string; entries?: unknown[] };
+      expect(res.status).toBe(409);
+      expect(body.error).toContain("Quota fetch refused");
+      expect(body.error).not.toContain("mock-gemini-environment-key");
+      expect(body.error).not.toContain("mock-ambient-google-key");
+      expect(body.error).not.toContain("C:\\mock\\credential-file.json");
+      expect(body.entries).toBeUndefined();
+      expect(usageCalls).toBe(0);
+      expect(fetched).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("discards quota results and suppresses callbacks when auth changes during usage", async () => {
+    let currentIdentity = "connection-before";
+    let usageCalls = 0;
+    const fetched: unknown[] = [], errors: unknown[] = [];
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => "1.6.0",
+      resolveAuth: async () => ({
+        authMethod: "oauth-personal",
+        identity: currentIdentity,
+        revision: currentIdentity === "connection-before" ? 4 : 5,
+        environmentFingerprint: "env-fingerprint",
+      }),
+      onQuotaFetched: (payload) => { fetched.push(payload); },
+      onQuotaError: (err) => { errors.push(err); },
+      usageRunner: async () => {
+        usageCalls += 1;
+        currentIdentity = "connection-after";
+        return JSON.stringify({ command: { data: { groups: [{ name: "Sensitive old account", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.9 }] }] } } });
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      const body = (await res.json()) as { error?: string; entries?: unknown[] };
+      expect(res.status).toBe(409);
+      expect(body.error).toContain("result was discarded");
+      expect(body.error).not.toContain("connection-before");
+      expect(body.entries).toBeUndefined();
+      expect(usageCalls).toBe(1);
+      expect(fetched).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("discards quota results when credential-bearing environment changes without a connection-id change", async () => {
+    let environmentFingerprint = "env-before";
+    const fetched: unknown[] = [];
+    const handle = await startAgyQuotaBridge({
+      getAgyVersion: () => "1.6.0",
+      resolveAuth: async () => ({
+        authMethod: "oauth-personal",
+        identity: "same-connection-binding",
+        revision: 8,
+        environmentFingerprint,
+      }),
+      onQuotaFetched: (payload) => { fetched.push(payload); },
+      usageRunner: async () => {
+        environmentFingerprint = "env-after";
+        return JSON.stringify({ command: { data: { groups: [{ name: "Old environment credential", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.8 }] }] } } });
+      },
+      token: BRIDGE_TEST_TOKEN,
+      port: 0,
+      timeoutMs: 200,
+    });
+    try {
+      const res = await fetch(handle.url, authorize());
+      const body = (await res.json()) as { error?: string; entries?: unknown[] };
+      expect(res.status).toBe(409);
+      expect(body.error).toContain("result was discarded");
+      expect(body.entries).toBeUndefined();
+      expect(fetched).toEqual([]);
     } finally {
       await handle.close();
     }
@@ -1497,6 +1636,11 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
 describe("TOS-5: agy usage failures trip the server breaker", () => {
   const QUOTA_429_FAILURE = "RESOURCE_EXHAUSTED (code 429) Individual quota reached";
   const TOS_403_FAILURE = "PERMISSION_DENIED (code 403): account disabled in this account for violation of Terms of Service";
+  const QUOTA_TEST_API_KEY = "quota-cache-test-api-key";
+  const QUOTA_TEST_AUTH = {
+    integrationConnection: { id: "quota-cache-test-connection", label: "Quota cache test" },
+    integrationCredential: { type: "key", key: QUOTA_TEST_API_KEY },
+  };
 
   async function withFakeAgyBinary<T>(run: () => Promise<T>): Promise<T> {
     const previous = process.env.AGY_BIN;
@@ -1517,6 +1661,9 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
   async function primeAgyUsageFailure(message: string): Promise<void> {
     clearAgyQuotaCache();
     await fetchAgyQuotaStructured({
+      authMethod: "gemini-api-key",
+      apiKey: QUOTA_TEST_API_KEY,
+      env: { AGY_BIN: process.execPath },
       cacheTtlMs: 0,
       failureCacheTtlMs: 60_000,
       usageRunner: async () => {
@@ -1528,6 +1675,7 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
   test("an agy usage 429 failure through rpc.quota trips the breaker and returns the cooldown block", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const harness = await setupMockPlugin({
+      ...QUOTA_TEST_AUTH,
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
     try {
@@ -1554,6 +1702,7 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
   test("an agy usage 403 ToS-disabled failure through rpc.quota returns the tos_disabled block", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const harness = await setupMockPlugin({
+      ...QUOTA_TEST_AUTH,
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
     });
     try {
@@ -1577,6 +1726,7 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const token = "z".repeat(32) + "5150";
     const harness = await setupMockPlugin({
+      ...QUOTA_TEST_AUTH,
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: true, token } } },
     });
     try {

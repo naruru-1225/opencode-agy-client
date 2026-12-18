@@ -7777,6 +7777,79 @@ describe("scoped permission save patterns", () => {
     }
   });
 
+  test("routes ACP delete and move permission requests through the host edit assertion and rejects denied requests", async () => {
+    const asserted: any[] = [];
+    let rejectPermission = false;
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_acp_mutation_permission" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+            if (rejectPermission) throw new Error("Permission denied: edit");
+          },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_acp_mutation_permission" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_acp_mutation_permission");
+      s.cwd = directory;
+      s.agent = "build";
+      const options = [
+        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+      ];
+
+      for (const [kind, target] of [
+        ["delete", path.join(directory, "remove-me.txt")],
+        ["move", path.join(directory, "renamed.txt")],
+      ]) {
+        const outcome = await (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp-mutation",
+          options,
+          toolCall: {
+            toolCallId: `call-${kind}`,
+            kind,
+            name: kind,
+            locations: [{ path: target }],
+            rawInput: { path: target },
+          },
+        });
+        expect(outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+        expect(asserted.at(-1)).toMatchObject({
+          action: "edit",
+          resources: [target],
+          metadata: { tool: kind },
+        });
+        expect("save" in asserted.at(-1)).toBe(false);
+      }
+
+      rejectPermission = true;
+      const denied = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-mutation",
+        options,
+        toolCall: {
+          toolCallId: "call-delete-denied",
+          kind: "delete",
+          name: "delete",
+          locations: [{ path: path.join(directory, "remove-me.txt") }],
+          rawInput: { path: path.join(directory, "remove-me.txt") },
+        },
+      });
+      expect(denied).toEqual({ outcome: "selected", optionId: "reject_once" });
+      expect(asserted.at(-1).action).toBe("edit");
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
   test("handlePermissionRequest passes scoped save, omits save on security warnings/destructive/unsafe ops, and always replies allow_once", async () => {
     const asserted: any[] = [];
     const directory = process.cwd();

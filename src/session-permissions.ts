@@ -173,7 +173,114 @@ export interface RecordedPermissionDenial {
 }
 
 export const MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3;
+export const MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN = 6;
 export const PERMISSION_CONTINUE_PREFIX = "[OpenCode permission notice]";
+
+export interface DeniedTargetEntry {
+  readonly canonicalTarget: string;
+  readonly action: string;
+  readonly tool: string;
+  readonly summary: string;
+  readonly isMutating: boolean;
+}
+
+const MUTATING_FILE_ACTIONS = new Set(["edit", "write", "delete", "move"]);
+const PATH_INPUT_KEYS = ["path", "filePath", "file_path", "targetPath", "target_path", "source", "destination", "dest", "src", "file", "Cwd", "cwd"] as const;
+
+export function isMutatingPermissionAction(action: string): boolean {
+  const norm = action.trim().toLowerCase();
+  return MUTATING_FILE_ACTIONS.has(norm) || norm === "shell" || norm === "execute";
+}
+
+/** Normalizes a file path or URL into a canonical comparison key for cross-tool denial dedup. */
+export function canonicalizeTargetForDenial(raw: string, cwd: string): string | undefined {
+  const trimmed = raw.trim().replace(/^["']+|["']+$/g, "");
+  if (!trimmed || trimmed.length > 1024 || /[*?[\]\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (/^https?:\/\//i.test(trimmed) || /^ftp:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname;
+      return `url:${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
+    } catch {
+      return undefined;
+    }
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith(".\\") || trimmed.startsWith("~/") || trimmed.startsWith("~\\") || trimmed.includes("/") || trimmed.includes("\\")) {
+    const resolved = resolvePermissionDirectory(trimmed, cwd).replace(/\\/g, "/");
+    return `path:${process.platform === "win32" ? resolved.toLowerCase() : resolved}`;
+  }
+  if (/^[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+$/.test(trimmed)) {
+    const resolved = resolvePermissionDirectory(trimmed, cwd).replace(/\\/g, "/");
+    return `path:${process.platform === "win32" ? resolved.toLowerCase() : resolved}`;
+  }
+  return undefined;
+}
+
+/** Extracts canonical target keys from permission resources and structured input fields. */
+export function extractCanonicalDenialTargets(
+  resources: readonly string[],
+  cwd: string,
+  input?: unknown,
+): string[] {
+  const out = new Set<string>();
+  for (const res of resources) {
+    const key = canonicalizeTargetForDenial(res, cwd);
+    if (key) out.add(key);
+  }
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    for (const field of PATH_INPUT_KEYS) {
+      const val = rec[field];
+      if (typeof val === "string") {
+        const key = canonicalizeTargetForDenial(val, cwd);
+        if (key) out.add(key);
+      }
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Checks whether a permission request targets the same canonical resource as a
+ * prior denial in this turn via a different tool, path spelling, or shell command.
+ * Does not claim to detect arbitrary obfuscated or dynamically constructed shell scripts.
+ */
+export function findCrossToolDeniedTargetMatch(
+  action: string,
+  resources: readonly string[],
+  cwd: string,
+  input: unknown,
+  deniedTargets: ReadonlyMap<string, DeniedTargetEntry> | undefined,
+): DeniedTargetEntry | undefined {
+  if (!deniedTargets || deniedTargets.size === 0) return undefined;
+  const normAction = action.trim().toLowerCase();
+  const requestMutating = isMutatingPermissionAction(normAction);
+  const requestTargets = extractCanonicalDenialTargets(resources, cwd, input);
+
+  for (const target of requestTargets) {
+    const hit = deniedTargets.get(target);
+    if (!hit) continue;
+    // Exact same action class or mutating cross-tool attempt on a mutating-denied target.
+    if (hit.action === normAction || (hit.isMutating && requestMutating)) return hit;
+  }
+
+  // Best-effort check for shell commands referencing a canonically denied file path.
+  if (normAction === "shell" || normAction === "execute") {
+    const rec = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
+    const cmd = typeof rec?.CommandLine === "string" ? rec.CommandLine : typeof rec?.command === "string" ? rec.command : "";
+    if (cmd.trim()) {
+      const tokens = cmd.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [];
+      for (const rawToken of tokens) {
+        const cleaned = rawToken.replace(/^["']+|["',;)]+$/g, "");
+        const key = canonicalizeTargetForDenial(cleaned, cwd);
+        if (!key) continue;
+        const hit = deniedTargets.get(key);
+        if (hit && hit.isMutating) return hit;
+      }
+    }
+  }
+  return undefined;
+}
 
 function canonicalizeForDigest(value: unknown, depth = 0): string {
   if (depth > 4) return "\"[max-depth]\"";

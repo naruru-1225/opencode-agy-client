@@ -70,16 +70,18 @@ All tests ran offline/isolated with zero model prompts (`modelCalls: 0` / `model
 
 ## 5. Rollback Procedure
 
-1. **Mandatory read-only preflight gate:** run:
+1. **Atomic, enforced rollback switch (replaces manual edit):**
    ```powershell
-   node scripts/check-catalog-rollback.mjs <path-to-opencode.db>
+   node scripts/switch-catalog-package.mjs --config <opencode.json> --db <opencode.db> --target <path-to-agy-client-0.7.1>
    ```
-   - Exit `0` (`safeToRollback: true`): no persisted session in `session_v2`/`session` or plugin KV state retains `gemini-helium`.
-   - Exit `2` (`ROLLBACK_BLOCKED`): **stop rollback.** Have the owner switch the listed sessions away from `gemini-helium` to another approved model (preserving session history and content), then re-run the gate until it exits `0`.
-   - Never silently fall back or overwrite session history.
-   - Note: `scripts/verify-catalog-backport-isolation.mjs` now also sends `Connection: close` and destroys child stdio pipes / unrefs managed children so the test runner exits cleanly without dangling handles.
-2. Restore **only** the prior `plugins[].package` reference pointing to the untouched `agy-client-0.7.1` vendor directory.
-3. Preserve both package directories, DB/cache, sessions, and logs/evidence for audit.
+   - Runs `inspectRollbackSafety(<opencode.db>)` **both before staging and immediately before atomic rename** (TOCTOU guard) whenever the target package lacks the pre-spawn Helium execution HOLD.
+   - Exit `2` (`ROLLBACK_BLOCKED` / `ROLLBACK_ABORTED_TOCTOU`): refuses to modify `opencode.json`. Have the owner switch the listed sessions in `session_v2`/`session` away from `gemini-helium` to another approved model (preserving session history and content), then re-run.
+   - Exit `0` (`SWITCHED`): backup written, only `plugins[].package` updated atomically, all other options untouched.
+   - Exit `1`: fail-closed on missing DB/config/invalid JSON without modifying `opencode.json`.
+   - Note: SQLite WAL files (`-wal`/`-shm`) must be kept alongside `opencode.db` if copying a DB for testing.
+   - Scope limit: this technically enforces the rollback gate for the standard switch script, not arbitrary manual edits to `opencode.json`.
+   - `scripts/verify-catalog-backport-isolation.mjs` sends `Connection: close` and destroys child stdio pipes / unrefs managed children so the test runner exits cleanly without dangling handles.
+2. Preserve both package directories, DB/cache, sessions, and logs/evidence for audit.
 
 ### Scope Decision: `0.7.1-catalog.3` vs Stop-on-Deny Fix
 - Keep `0.7.1-catalog.3` as a **catalog-only minimal patch** (3 files, +45 / -17 lines, verified reproducible and unpacked).

@@ -28,17 +28,24 @@ Evidence in `src/acp-client.ts`, `src/session-bridge.ts`, and `src/session-permi
    - If `liveProc.prompt()` rejects with an error, a cancelled turn finishes with `"cancelled"/"stop"`, and any other error terminates the stream via `finishControllerWithError` and clears `s.activeTurn`.
 
 ## Implemented Fix Summary
-- Added deterministic `permissionDenialFingerprint(action, tool, resources, input)` and `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3` in `src/session-permissions.ts`.
-- Extended `buildPermissionContinuationPrompt(denial, previouslyDenied)` to remind the model of all previously denied ops in the current user turn (do not retry or circumvent).
-- In `src/session-bridge.ts`:
-  - Track `deniedPermissionFingerprintsInUserTurn`, `continuedPermissionFingerprintsInUserTurn`, and `deniedPermissionSummariesInUserTurn` on `BridgeSession` (reset on new user turn / session reset; preserved across history rebuild on continuation turns).
-  - Record `lastPermissionDenial` (`kind: "blocked"`) and fingerprint on native `delete`/`move` callback refusal.
-  - Short-circuit repeated requests matching an already-denied fingerprint in the same user turn without re-asserting OpenCode/user permission.
-  - Fixed a real bug at turn completion: check `!cancelled` (covering both `turn.cancelled` and ACP `stopReason === "cancelled"`) instead of only `!turn.cancelled`, because `mapAcpStopReason("cancelled").unified` returns `"stop"`.
-  - Allow up to `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN` (3) distinct policy/corrected denials to auto-continue per user turn while stopping immediately on repeated identical operations, `Permission.DeclinedError`, ambiguous `cancelled`, API/transport errors, global block, or cooldown.
-- **Quota impact note:** each auto-continuation triggers an additional external model turn via `ctx.session.synthetic({ delivery: "queue", resume: true })` (capped at 3 distinct continuations per user turn).
+- **Deterministic dedup & cross-tool target matching (`src/session-permissions.ts`):**
+  - `permissionDenialFingerprint(action, tool, resources, input)` for exact op dedup.
+  - `canonicalizeTargetForDenial`, `extractCanonicalDenialTargets`, and `findCrossToolDeniedTargetMatch` normalize paths (including `./../` traversal, `/` vs `\`, Windows case) and URLs to block cross-tool / alternate-expression mutating retries (e.g., `write_file` or `shell` targeting a path whose `edit` was denied) while still allowing `read` on that path.
+  - Honest scope limit: does not claim to detect arbitrary obfuscated or dynamically constructed shell scripts.
+- **Progress-aware continuation control (`src/session-bridge.ts`):**
+  - `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3` (stalled / no-progress cap) and `MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN = 6` (absolute per-turn quota ceiling).
+  - Counts completed non-error permitted tool calls (`completedPermittedToolsInUserTurn`); making real progress resets the stalled counter while respecting the absolute ceiling of 6.
+  - Tracks `deniedPermissionFingerprintsInUserTurn`, `continuedPermissionFingerprintsInUserTurn`, `deniedPermissionSummariesInUserTurn`, and `deniedPermissionTargetsInUserTurn` on `BridgeSession` (reset on new user turn / session reset; preserved across history rebuild on continuation turns).
+  - Records `lastPermissionDenial` (`kind: "blocked"`) and canonical targets on native `delete`/`move` callback refusal.
+  - Short-circuits exact repeated and cross-tool matching retries without re-asserting OpenCode/user permission.
+  - Fixed turn-completion bug: checks `!cancelled` (covering both `turn.cancelled` and ACP `stopReason === "cancelled"`) because `mapAcpStopReason("cancelled").unified` returns `"stop"`.
+  - Preserves existing tested contracts: `Permission.DeclinedError` (explicit user decline / unknown fail-closed error) stops silently (`guardrails.test.ts:9377`), and `hasTextAfterLastPermissionDenial` skips duplicate continuation when the assistant already answered (`guardrails.test.ts:9400`).
+- **Quota impact note:** each auto-continuation triggers an additional external model turn via `ctx.session.synthetic({ delivery: "queue", resume: true })` (max 3 stalled, max 6 total per user turn).
 
 ## Verification
-- `bun test test/permission-continuation.test.ts`: **6/6 pass** (29 assertions).
+- `bun test test/permission-continuation.test.ts`: **9/9 pass** (46 assertions).
+- `bun test test/permission-continuation.test.ts test/review-mode-catalog.test.ts test/guardian-binding.test.ts test/prompt-guard.test.ts`: **71/71 pass** (14,091 assertions).
 - `npm run typecheck`: **PASS** (0 errors).
-- Targeted regression (`guardrails`, `prompt-guard`, `permission-continuation`, `review-mode-catalog`, `guardian-binding`): **216/218 pass** (all permission/continuation/guardrail tests pass; 2 unrelated pre-existing failures on Windows sandbox temp-dir MCP handover and symlink privilege).
+- Prior 2 failures in `guardrails.test.ts` classified (not skipped):
+  - `guardrails.test.ts:1523` (MCP handover `allowHandover: true` across bridges using `os.tmpdir()`): unrelated to permission continuation.
+  - `guardrails.test.ts:1599` (`fs.symlinkSync(..., "junction")`): Windows sandbox junction creation privilege restriction.

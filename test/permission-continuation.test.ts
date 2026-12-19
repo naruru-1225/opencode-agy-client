@@ -5,7 +5,10 @@ import fs from "node:fs";
 import { AgySessionBridge } from "../src/session-bridge.js";
 import {
   MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN,
+  MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN,
   buildPermissionContinuationPrompt,
+  canonicalizeTargetForDenial,
+  findCrossToolDeniedTargetMatch,
   permissionDenialFingerprint,
 } from "../src/session-permissions.js";
 
@@ -336,5 +339,138 @@ describe("permission denial continuation & dedup", () => {
       ["shell:a", "edit:b.txt"],
     );
     expect(prompt).toContain("Previously denied in this turn (do not retry or circumvent): shell:a; edit:b.txt.");
+  });
+
+  test("blocks cross-tool and alternate-expression retries against a denied canonical target while allowing read", async () => {
+    await withTempDir("agy-perm-crosstool-", async (root) => {
+      const syntheticCalls: any[] = [];
+      let assertCalls: string[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async (req) => {
+          assertCalls.push(String(req.action));
+          if (req.action === "read") return;
+          throw { _tag: "Permission.BlockedError", message: `Denied ${req.action}` };
+        },
+      });
+      try {
+        const sid = "ses_crosstool";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+        const target = path.join(root, "src", "secret.ts");
+        const altSpelling = path.join(root, "src", "nested", "..", "secret.ts");
+
+        acp.setNextPrompt(async () => {
+          // 1. Initial edit denied
+          const o1 = await acp.sendPermission({ toolCallId: "tc1", name: "edit", kind: "edit", locationPath: target });
+          expect(o1).toEqual({ outcome: "selected", optionId: "reject_1" });
+          // 2. Alternate path spelling edit -> blocked without re-asserting
+          const o2 = await acp.sendPermission({ toolCallId: "tc2", name: "write_file", kind: "edit", locationPath: altSpelling });
+          expect(o2).toEqual({ outcome: "selected", optionId: "reject_1" });
+          // 3. Shell command targeting the same file -> blocked without re-asserting
+          const o3 = await acp.sendPermission({
+            toolCallId: "tc3",
+            name: "bash",
+            kind: "execute",
+            rawInput: { CommandLine: `echo x > "${altSpelling}"` },
+          });
+          expect(o3).toEqual({ outcome: "selected", optionId: "reject_1" });
+          // 4. Read-only check on the same file stays allowed
+          const o4 = await acp.sendPermission({ toolCallId: "tc4", name: "read", kind: "read", locationPath: target });
+          expect(o4).toEqual({ outcome: "selected", optionId: "allow_1" });
+          return { stopReason: "end_turn" };
+        });
+
+        await drainStream((await model.doStream({ prompt: [userMsg("Modify secret.ts")], headers } as any)).stream);
+        expect(assertCalls).toEqual(["edit", "read"]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("extends continuation beyond stalled cap when permitted tools complete, up to MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN", async () => {
+    await withTempDir("agy-perm-progress-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async (req) => {
+          throw { _tag: "Permission.BlockedError", message: `Blocked ${req.action}` };
+        },
+      });
+      try {
+        const sid = "ses_progress";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+        let history = [userMsg("Run progressive task")];
+
+        for (let i = 0; i < MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN; i++) {
+          acp.setNextPrompt(async () => {
+            // Simulate a permitted tool completing between denials (real progress)
+            (bridge as any).handleAcpUpdate(acp.session, {
+              sessionUpdate: "tool_call",
+              toolCallId: `ok_${i}`,
+              name: "read",
+              kind: "read",
+              status: "completed",
+              content: [{ type: "text", text: "ok" }],
+            });
+            await acp.sendPermission({
+              toolCallId: `deny_${i}`,
+              name: "write",
+              kind: "edit",
+              locationPath: path.join(root, `file_${i}.txt`),
+            });
+            return { stopReason: "end_turn" };
+          });
+          await drainStream((await model.doStream({ prompt: history, headers } as any)).stream);
+          expect(syntheticCalls).toHaveLength(i + 1);
+          history = [...history, userMsg(syntheticCalls[i].text)];
+        }
+
+        // Next denial hits the absolute total quota ceiling
+        acp.setNextPrompt(async () => {
+          (bridge as any).handleAcpUpdate(acp.session, {
+            sessionUpdate: "tool_call",
+            toolCallId: "ok_final",
+            name: "read",
+            kind: "read",
+            status: "completed",
+            content: [{ type: "text", text: "ok" }],
+          });
+          await acp.sendPermission({
+            toolCallId: "deny_final",
+            name: "write",
+            kind: "edit",
+            locationPath: path.join(root, "file_final.txt"),
+          });
+          return { stopReason: "end_turn" };
+        });
+        const finalRes = await drainStream((await model.doStream({ prompt: history, headers } as any)).stream);
+        expect(syntheticCalls).toHaveLength(MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN);
+        expect(finalRes.text).toContain("Antigravity stopped this turn.");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("canonicalizeTargetForDenial and findCrossToolDeniedTargetMatch normalize paths and URLs", () => {
+    const cwd = path.resolve(os.tmpdir(), "agy-norm-test");
+    const p1 = canonicalizeTargetForDenial("./src/../a.txt", cwd);
+    const p2 = canonicalizeTargetForDenial(path.join(cwd, "a.txt"), cwd);
+    expect(p1).toBe(p2);
+    const u1 = canonicalizeTargetForDenial("HTTPS://Example.COM/path/", cwd);
+    const u2 = canonicalizeTargetForDenial("https://example.com/path", cwd);
+    expect(u1).toBe(u2);
+    const denied = new Map([
+      [p1!, { canonicalTarget: p1!, action: "edit", tool: "edit", summary: "edit:a.txt", isMutating: true }],
+    ]);
+    expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: `type ${path.join(cwd, "a.txt")}` }, denied)).toBeTruthy();
+    expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "a.txt")], cwd, {}, denied)).toBeUndefined();
   });
 });

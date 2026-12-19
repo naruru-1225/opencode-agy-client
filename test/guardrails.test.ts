@@ -9281,9 +9281,9 @@ describe("OpenCode v2 permission rejection continuation", () => {
     expect(classifyPermissionAssertError({ _tag: "Permission.DeclinedError" })).toEqual({ kind: "declined" });
   });
 
-  test("fails closed to declined for unknown errors", () => {
-    expect(classifyPermissionAssertError(new Error("boom"))).toEqual({ kind: "declined" });
-    expect(classifyPermissionAssertError(undefined)).toEqual({ kind: "declined" });
+  test("fails closed to unknown for untagged or unexpected errors", () => {
+    expect(classifyPermissionAssertError(new Error("boom"))).toEqual({ kind: "unknown" });
+    expect(classifyPermissionAssertError(undefined)).toEqual({ kind: "unknown" });
   });
 
   test("auto-continues once after a silent policy denial, stops with a notice at the per-turn cap, and resets for a new user turn", async () => {
@@ -9374,7 +9374,12 @@ describe("OpenCode v2 permission rejection continuation", () => {
     });
   });
 
-  test("declined rejections stop silently without a synthetic continuation or fallback notice", async () => {
+  // Safety contract update (owner ruling B1, 2026-12-20):
+  // An explicit structured Permission.DeclinedError represents declining a single
+  // operation (not cancelling the whole task). Independent permitted work may
+  // continue while the declined operation remains blocked. Unknown/untagged errors
+  // remain strictly fail-closed and stop silently with zero continuations.
+  test("explicit structured DeclinedError continues independent work while keeping declined action blocked", async () => {
     await withTempDir("agy-perm-declined-", async (root) => {
       const syntheticCalls: any[] = [];
       const bridge = createPermissionBridge({
@@ -9384,6 +9389,31 @@ describe("OpenCode v2 permission rejection continuation", () => {
       });
       try {
         const sessionID = "ses_permission_declined";
+        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
+        expect(r1.rawFinish).toBe("end_turn");
+        expect(r1.text).toBe("");
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission decline recovery");
+        expect(syntheticCalls[0].text).toContain("declined permission");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("unknown untagged permission errors stop silently fail-closed without synthetic continuation", async () => {
+    await withTempDir("agy-perm-unknown-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({
+        directory: root,
+        syntheticCalls,
+        rejection: new Error("unexpected permission bridge failure"),
+      });
+      try {
+        const sessionID = "ses_permission_unknown";
         installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
         const model = bridge.createLanguageModel("gemini-4-neon");
         const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };

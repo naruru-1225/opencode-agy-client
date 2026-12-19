@@ -42,7 +42,7 @@ function replaceOnce(text, before, after) {
 let bridge = fs.readFileSync(path.join(source, "src/session-bridge.ts"), "utf8");
 bridge = replaceOnce(bridge,
   'const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";',
-  'const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";\nconst CATALOG_TTL_MS = 24 * 60 * 60 * 1000;\nconst catalogStale = (time: number) => !Number.isFinite(time) || time <= 0 || time > Date.now() || Date.now() - time >= CATALOG_TTL_MS;');
+  'const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1";\nconst CATALOG_TTL_MS = 24 * 60 * 60 * 1000;\nconst catalogStale = (time: number) => !Number.isFinite(time) || time <= 0 || time > Date.now() || Date.now() - time >= CATALOG_TTL_MS;\nconst isHeliumModelId = (id: unknown) => typeof id === "string" && /^(?:[a-z0-9._-]+\\/)?gemini[-_]?helium(?:$|[^a-z0-9])/i.test(id.trim());');
 bridge = replaceOnce(bridge, "  private catalogHydratedFromSource = false;", "  private catalogHydratedFromSource = false;\n  private catalogRefreshedAt = 0;");
 bridge = replaceOnce(bridge,
   "if (this.disposed || this.catalogHydratedFromSource || isTempDirectory(this.defaultCwd)) return false;",
@@ -72,7 +72,7 @@ bridge = replaceOnce(bridge,
   '      const stamp = raw && typeof raw === "object" ? (raw as Record<string, unknown>).refreshedAt : undefined;\n      this.catalogRefreshedAt = typeof stamp === "number" ? stamp : 0;\n      const parsed = parseStoredCatalog(raw);\n      for (const [modelId, limit]');
 bridge = replaceOnce(bridge,
   "      if (\n        probedUpdated ||\n        catalogChanged ||\n        JSON.stringify(merged) !== JSON.stringify(stored.models) ||\n        Object.keys(probed).length !== stored.probed.size ||\n        Object.keys(contextLimits).length !== stored.contextLimits.size\n      ) {\n        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: merged, probed, contextLimits });\n      }",
-  "      const refreshedAt = Date.now();\n      await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: merged, probed, contextLimits, refreshedAt });\n      this.catalogRefreshedAt = refreshedAt;");
+  "      const refreshedAt = sessionResult?.models ? Date.now() : this.catalogRefreshedAt;\n      if (sessionResult?.models || probedUpdated || catalogChanged || JSON.stringify(merged) !== JSON.stringify(stored.models) || Object.keys(probed).length !== stored.probed.size || Object.keys(contextLimits).length !== stored.contextLimits.size) {\n        await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: merged, probed, contextLimits, refreshedAt });\n      }\n      if (sessionResult?.models) this.catalogRefreshedAt = refreshedAt;");
 bridge = replaceOnce(bridge,
   "await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: withLimit, probed, contextLimits });",
   "await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: withLimit, probed, contextLimits, refreshedAt: this.catalogRefreshedAt });");
@@ -80,11 +80,17 @@ bridge = replaceOnce(bridge,
   '        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };',
   `        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
         // Discovery and manual selection are not execution acceptance.
-        // Keep this explicit, narrow hold until Helium's product route is accepted.
-        if (/^gemini-helium(?:-|$)/i.test(modelID)) {
+        // Keep this explicit hold until Helium's product route is accepted.
+        if (isHeliumModelId(modelID)) {
           const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
           const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
           if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
+          return { stream: bridge.immediateErrorStream(new Error("Helium execution is not accepted in this catalog-only candidate."), "model_not_accepted", prevCtx) };
+        }`);
+bridge = replaceOnce(bridge,
+  "        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);",
+  `        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
+        if (isHeliumModelId(target.acpModelId) || isHeliumModelId(target.baseModelId)) {
           return { stream: bridge.immediateErrorStream(new Error("Helium execution is not accepted in this catalog-only candidate."), "model_not_accepted", prevCtx) };
         }`);
 
@@ -108,6 +114,6 @@ fs.writeFileSync(path.join(output, "src/session-bridge.ts"), bridge);
 fs.writeFileSync(path.join(output, "src/index.ts"), index);
 const pkg = JSON.parse(fs.readFileSync(path.join(output, "package.json"), "utf8"));
 if (pkg.version !== "0.7.1") throw new Error("Unexpected package version.");
-pkg.version = "0.7.1-catalog.3";
+pkg.version = "0.7.1-catalog.4";
 fs.writeFileSync(path.join(output, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
 console.log(JSON.stringify({ source, output, version: pkg.version, modified: ["src/session-bridge.ts", "src/index.ts", "package.json"], sourceHashes: expected }, null, 2));

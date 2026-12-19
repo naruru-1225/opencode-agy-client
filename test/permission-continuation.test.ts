@@ -398,6 +398,7 @@ describe("permission denial continuation & dedup", () => {
         directory: root,
         syntheticCalls,
         onAssert: async (req) => {
+          if (req.action === "read") return;
           throw { _tag: "Permission.BlockedError", message: `Blocked ${req.action}` };
         },
       });
@@ -410,7 +411,8 @@ describe("permission denial continuation & dedup", () => {
 
         for (let i = 0; i < MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN; i++) {
           acp.setNextPrompt(async () => {
-            // Simulate a permitted tool completing between denials (real progress)
+            // Simulate a genuinely permitted tool completing between denials (real progress)
+            await acp.sendPermission({ toolCallId: `ok_${i}`, name: "read", kind: "read", locationPath: path.join(root, `ok_${i}.txt`) });
             (bridge as any).handleAcpUpdate(acp.session, {
               sessionUpdate: "tool_call",
               toolCallId: `ok_${i}`,
@@ -434,6 +436,7 @@ describe("permission denial continuation & dedup", () => {
 
         // Next denial hits the absolute total quota ceiling
         acp.setNextPrompt(async () => {
+          await acp.sendPermission({ toolCallId: "ok_final", name: "read", kind: "read", locationPath: path.join(root, "ok_final.txt") });
           (bridge as any).handleAcpUpdate(acp.session, {
             sessionUpdate: "tool_call",
             toolCallId: "ok_final",
@@ -490,13 +493,16 @@ describe("permission denial continuation & dedup", () => {
     expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "secret2", "public.txt")], cwd, {}, deniedMap)).toBeUndefined();
   });
 
-  test("does not count denied or duplicate toolCallId completion notifications as progress", async () => {
+  test("does not count denied, unknown, or duplicate toolCallId completion notifications as progress", async () => {
     await withTempDir("agy-perm-prog-dedup-", async (root) => {
       const syntheticCalls: any[] = [];
       const bridge = createHarnessBridge({
         directory: root,
         syntheticCalls,
-        onAssert: async () => { throw { _tag: "Permission.BlockedError", message: "Denied" }; },
+        onAssert: async (req) => {
+          if (req.resources?.some((r: string) => r.includes("ok.txt"))) return;
+          throw { _tag: "Permission.BlockedError", message: "Denied" };
+        },
       });
       try {
         const sid = "ses_prog_dedup";
@@ -508,13 +514,162 @@ describe("permission denial continuation & dedup", () => {
           await acp.sendPermission({ toolCallId: "denied_1", name: "read", kind: "read", locationPath: path.join(root, "x.txt") });
           // Denied call reporting completed -> must NOT count
           (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call", toolCallId: "denied_1", name: "read", kind: "read", status: "completed" });
+          // Unknown toolCallId never approved via permission.assert -> must NOT count
+          (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call", toolCallId: "unknown_1", name: "read", kind: "read", status: "completed" });
           // Permitted call completed twice (duplicate) -> must count ONCE
+          await acp.sendPermission({ toolCallId: "ok_1", name: "read", kind: "read", locationPath: path.join(root, "ok.txt") });
           (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call", toolCallId: "ok_1", name: "read", kind: "read", status: "completed" });
           (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call_update", toolCallId: "ok_1", status: "completed" });
           return { stopReason: "end_turn" };
         });
         await drainStream((await model.doStream({ prompt: [userMsg("Inspect files")], headers } as any)).stream);
         expect(acp.session.completedPermittedToolsInUserTurn).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("does not poison workspace edits when a shell command with Cwd is denied", async () => {
+    await withTempDir("agy-perm-cwd-poison-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const assertActions: string[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async (req) => {
+          assertActions.push(String(req.action));
+          if (req.action === "shell") throw { _tag: "Permission.BlockedError", message: "Push blocked" };
+        },
+      });
+      try {
+        const sid = "ses_cwd_poison";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+
+        acp.setNextPrompt(async () => {
+          const o1 = await acp.sendPermission({
+            toolCallId: "tc_shell",
+            name: "bash",
+            kind: "execute",
+            rawInput: { CommandLine: "git push origin main", Cwd: root },
+          });
+          expect(o1).toEqual({ outcome: "selected", optionId: "reject_1" });
+          // Unrelated edit in workspace MUST still be allowed (not blocked by Cwd poisoning)
+          const o2 = await acp.sendPermission({
+            toolCallId: "tc_edit",
+            name: "edit",
+            kind: "edit",
+            locationPath: path.join(root, "src", "app.ts"),
+          });
+          expect(o2).toEqual({ outcome: "selected", optionId: "allow_1" });
+          return { stopReason: "end_turn" };
+        });
+        await drainStream((await model.doStream({ prompt: [userMsg("Edit app and push")], headers } as any)).stream);
+        expect(assertActions).toEqual(["shell", "edit"]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("continues on explicit DeclinedError with denial-stop explanatory text, while keeping unknown errors fail-closed", async () => {
+    await withTempDir("agy-perm-declined-text-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async (req) => {
+          if (req.action === "read") throw { _tag: "Permission.DeclinedError" };
+          throw new Error("unexpected bridge error");
+        },
+      });
+      try {
+        const sid = "ses_declined_stop_text";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+
+        acp.setNextPrompt(async () => {
+          await acp.sendPermission({ toolCallId: "tc_read", name: "read", kind: "read", locationPath: path.join(root, "secret.txt") });
+          (bridge as any).handleAcpUpdate(acp.session, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "読み取りが拒否されたため続行できません。" },
+          });
+          return { stopReason: "end_turn" };
+        });
+        await drainStream((await model.doStream({ prompt: [userMsg("Inspect files and summarize")], headers } as any)).stream);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0].text).toContain("declined permission");
+
+        // Unknown error must remain fail-closed with zero continuation
+        const sid2 = "ses_unknown_err";
+        const acp2 = installSyntheticAcp(bridge, sid2, root);
+        acp2.setNextPrompt(async () => {
+          await acp2.sendPermission({ toolCallId: "tc_edit", name: "edit", kind: "edit", locationPath: path.join(root, "x.ts") });
+          return { stopReason: "end_turn" };
+        });
+        await drainStream((await model.doStream({ prompt: [userMsg("Edit")], headers: { ...headers, "x-opencode-session-id": sid2 } } as any)).stream);
+        expect(syntheticCalls).toHaveLength(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("extracts shell targets properly and blocks parent-dir search, no-space redirect, --file=, and cd+relative retries", () => {
+    const cwd = path.resolve(os.tmpdir(), "agy-shell-ext-test");
+    const secretFile = path.join(cwd, "secret", "key.txt");
+    const secretKey = canonicalizeTargetForDenial(secretFile, cwd)!;
+    const deniedMap = new Map([
+      [secretKey, { canonicalTarget: secretKey, action: "read", tool: "read", summary: "read:secret/key.txt", isMutating: false }],
+    ]);
+    // Parent directory search/grep after child read denial -> blocked
+    expect(findCrossToolDeniedTargetMatch("search", [path.join(cwd, "secret")], cwd, {}, deniedMap)).toBeTruthy();
+    // Sibling path -> allowed
+    expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "secret2", "public.txt")], cwd, {}, deniedMap)).toBeUndefined();
+    // No-space redirection -> blocked
+    expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: `echo x>${secretFile}` }, deniedMap)).toBeTruthy();
+    // --file= flag -> blocked
+    expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: `grep foo --file=${secretFile}` }, deniedMap)).toBeTruthy();
+    // cd into subdir followed by relative filename -> blocked
+    expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: "cd secret && cat key.txt" }, deniedMap)).toBeTruthy();
+    // Shell denial itself extracts the actual file target (not the whole command string)
+    const shellTargets = findCrossToolDeniedTargetMatch("edit", [path.join(cwd, "src", "secret.ts")], cwd, {}, new Map([
+      [canonicalizeTargetForDenial(path.join(cwd, "src", "secret.ts"), cwd)!, {
+        canonicalTarget: canonicalizeTargetForDenial(path.join(cwd, "src", "secret.ts"), cwd)!,
+        action: "shell",
+        tool: "bash",
+        summary: "shell:echo",
+        isMutating: true,
+      }],
+    ]));
+    expect(shellTargets).toBeTruthy();
+  });
+
+  test("rolls back continuation counter and records lastError when ctx.session.synthetic rejects", async () => {
+    await withTempDir("agy-perm-synth-rollback-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async () => { throw { _tag: "Permission.BlockedError", message: "Denied" }; },
+      });
+      (bridge as any).ctx.session.synthetic = async () => { throw new Error("synthetic queue down"); };
+      try {
+        const sid = "ses_synth_rollback";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+        acp.setNextPrompt(async () => {
+          await acp.sendPermission({ toolCallId: "tc1", name: "read", kind: "read", locationPath: path.join(root, "a.txt") });
+          return { stopReason: "end_turn" };
+        });
+        await drainStream((await model.doStream({ prompt: [userMsg("Do work")], headers } as any)).stream);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(acp.session.permissionAutoContinuesInUserTurn).toBe(0);
+        expect(String(acp.session.lastError ?? "")).toContain("synthetic queue down");
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }

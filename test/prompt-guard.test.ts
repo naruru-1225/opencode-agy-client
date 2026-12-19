@@ -1713,7 +1713,7 @@ propTest(
     ({ mode, arbitrary, tag, useName, tagDepth, cyclic, padLen, secret }) => {
       if (mode === "arbitrary") {
         const result = classifyPermissionAssertError(arbitrary);
-        expect(["blocked", "corrected", "declined"]).toContain(result.kind);
+        expect(["blocked", "corrected", "declined", "unknown"]).toContain(result.kind);
         if (result.message !== undefined) {
           expect(result.message).toBe(result.message.trim());
           expect(result.message.length).toBeLessThanOrEqual(500);
@@ -1744,8 +1744,8 @@ propTest(
               normalized as "BlockedError" | "CorrectedError" | "DeclinedError"
             ]
           : undefined;
-      if (recognized === undefined || recognized === "declined") {
-        expect(result).toEqual({ kind: "declined" });
+      if (recognized === undefined) {
+        expect(result).toEqual({ kind: "unknown" });
         return;
       }
       expect(result.kind).toBe(recognized);
@@ -1848,6 +1848,7 @@ propTest(
       expect(prompt).toContain(actionFragment);
       expect(notice).toContain(actionFragment);
       if (c.kind === "corrected") expect(prompt).toContain(`for action ${actionFragment} `);
+      else if (c.kind === "declined") expect(prompt).toContain(`declined permission for action ${actionFragment} `);
       else expect(prompt).toContain(`denied ${actionFragment} `);
     }
     if (!toolFragment) expect(prompt).toContain("tool unknown");
@@ -1860,7 +1861,7 @@ propTest(
     }
     if (agentFragment) {
       expect(notice).toContain(` Active agent: ${agentFragment}`);
-      if (c.kind === "corrected") expect(prompt).not.toContain(", active agent ");
+      if (c.kind === "corrected" || c.kind === "declined") expect(prompt).not.toContain(", active agent ");
       else expect(prompt).toContain(`, active agent ${agentFragment}`);
     } else {
       expect(prompt).not.toContain(", active agent ");
@@ -1877,7 +1878,19 @@ propTest(
         expect(prompt).toContain("without feedback");
         expect(notice).not.toContain(" Reason: ");
       }
-    } else {
+    } else if (c.kind === "declined") {
+      expect(prompt).toContain("The user declined permission for action");
+      expect(prompt).toContain("Do not repeat or circumvent");
+      expect(notice).toContain("The user declined permission for ");
+      if (messageFragment) {
+        expect(prompt).toContain(`(${messageFragment}`);
+        expect(notice).toContain(` Reason: ${messageFragment}`);
+      } else {
+        expect(notice).not.toContain(" Reason: ");
+      }
+      return;
+    }
+    if (c.kind !== "corrected") {
       expect(prompt).toContain("OpenCode's permission policy denied");
       expect(prompt).toContain("Do not repeat or circumvent");
       expect(notice).toContain("OpenCode's permission policy denied ");

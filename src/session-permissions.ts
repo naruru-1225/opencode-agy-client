@@ -161,7 +161,7 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   return !prefix || /[*?[\]]/.test(prefix) ? undefined : `${prefix} *`;
 }
 
-export type PermissionRejectionKind = "blocked" | "corrected" | "declined";
+export type PermissionRejectionKind = "blocked" | "corrected" | "declined" | "unknown";
 export interface ClassifiedPermissionRejection { readonly kind: PermissionRejectionKind; readonly message?: string; }
 export interface RecordedPermissionDenial {
   readonly kind: PermissionRejectionKind;
@@ -187,11 +187,22 @@ export interface DeniedTargetEntry {
 
 const MUTATING_FILE_ACTIONS = new Set(["edit", "write", "delete", "move"]);
 const READ_ACTIONS = new Set(["read", "list", "search", "grep", "glob"]);
-const PATH_INPUT_KEYS = ["path", "filePath", "file_path", "targetPath", "target_path", "source", "destination", "dest", "src", "file", "dir", "directory", "Cwd", "cwd"] as const;
+const DIRECTORY_SEARCH_ACTIONS = new Set(["list", "search", "grep", "glob"]);
+// Intentionally excludes execution-context fields ("Cwd", "cwd") so denying a shell
+// command does not poison the entire workspace directory for unrelated edits.
+const PATH_INPUT_KEYS = ["path", "filePath", "file_path", "targetPath", "target_path", "source", "destination", "dest", "src", "file", "dir", "directory"] as const;
+const SHELL_STOP_WORDS = new Set(["echo", "printf", "true", "false", "cd", "pushd", "popd", "set-location", "sl", "export", "set", "env"]);
+const DENIAL_STOP_TEXT_RE = /(?:cannot|can't|unable to|won't|will not|stopped|stopping|halted|aborting)\s+(?:proceed|continue|complete|finish|go on|read|write|edit|run)|(?:permission|access|read|write|edit|command|tool).{0,40}(?:denied|rejected|refused|blocked)|(?:拒否|不許可|ブロック).{0,24}(?:ため|ので|により|され)|(?:続行|継続|実行|完了)(?:できません|できない|不可|を停止|を中止)|作業を停止/i;
 
 export function isMutatingPermissionAction(action: string): boolean {
   const norm = action.trim().toLowerCase();
   return MUTATING_FILE_ACTIONS.has(norm) || norm === "shell" || norm === "execute";
+}
+
+export function isDenialStopText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return DENIAL_STOP_TEXT_RE.test(trimmed);
 }
 
 function isSameOrChildPathKey(candidate: string, denied: string): boolean {
@@ -199,6 +210,26 @@ function isSameOrChildPathKey(candidate: string, denied: string): boolean {
   if (!candidate.startsWith("path:") || !denied.startsWith("path:")) return false;
   const prefix = denied.endsWith("/") ? denied : `${denied}/`;
   return candidate.startsWith(prefix);
+}
+
+function realpathNearestExistingAncestor(resolved: string): string {
+  const tail: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      if (fs.existsSync(current)) {
+        const real = fs.realpathSync(current);
+        return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      }
+    } catch {
+      // Stop walking if realpath fails due to permission or OS error.
+      return resolved;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return resolved;
+    tail.push(path.basename(current));
+    current = parent;
+  }
 }
 
 /** Normalizes a file path or URL into a canonical comparison key for cross-tool denial dedup. */
@@ -215,41 +246,134 @@ export function canonicalizeTargetForDenial(raw: string, cwd: string): string | 
     }
   }
   if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith(".\\") || trimmed.startsWith("~/") || trimmed.startsWith("~\\") || trimmed.includes("/") || trimmed.includes("\\")) {
-    let resolved = resolvePermissionDirectory(trimmed, cwd);
-    try {
-      if (fs.existsSync(resolved)) resolved = fs.realpathSync(resolved);
-    } catch {}
+    const resolved = realpathNearestExistingAncestor(resolvePermissionDirectory(trimmed, cwd));
     const normalized = resolved.replace(/\\/g, "/");
     return `path:${process.platform === "win32" ? normalized.toLowerCase() : normalized}`;
   }
   if (/^[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+$/.test(trimmed)) {
-    let resolved = resolvePermissionDirectory(trimmed, cwd);
-    try {
-      if (fs.existsSync(resolved)) resolved = fs.realpathSync(resolved);
-    } catch {}
+    const resolved = realpathNearestExistingAncestor(resolvePermissionDirectory(trimmed, cwd));
     const normalized = resolved.replace(/\\/g, "/");
     return `path:${process.platform === "win32" ? normalized.toLowerCase() : normalized}`;
   }
   return undefined;
 }
 
-/** Extracts canonical target keys from permission resources and structured input fields. */
+function stripShellTokenPunctuation(rawToken: string): string[] {
+  const out: string[] = [];
+  const trimmed = rawToken.trim();
+  if (!trimmed) return out;
+  // Handle no-space redirections like `echo x>secret/key.txt`, `cat<secret.txt`, `cmd 2>>err.log`.
+  const redirParts = trimmed.split(/(?:2>>|2>|>>|>|<)/);
+  const candidates = redirParts.length > 1 ? redirParts.slice(1) : [trimmed];
+  for (const part of candidates) {
+    const unquoted = part.replace(/^["'(]+|["',;)]+$/g, "");
+    if (!unquoted) continue;
+    // Handle `--file=path`, `--path=path`, `-o=path` style flags.
+    const eqIdx = unquoted.indexOf("=");
+    if (eqIdx > 0 && unquoted.startsWith("-") && eqIdx < unquoted.length - 1) {
+      out.push(unquoted.slice(eqIdx + 1).replace(/^["']+|["']+$/g, ""));
+    } else {
+      out.push(unquoted);
+    }
+  }
+  return out;
+}
+
+function extractShellTargetPaths(command: string, baseCwd: string): string[] {
+  const results = new Set<string>();
+  let activeCwd = path.resolve(baseCwd);
+  const segments = command.split(/(?:&&|\|\||[;|\r\n]+)/);
+  for (const seg of segments) {
+    const tokens = seg.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [];
+    if (tokens.length === 0) continue;
+    const cmdName = tokens[0].replace(/^["']+|["']+$/g, "").toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+    if ((cmdName === "cd" || cmdName === "pushd" || cmdName === "set-location" || cmdName === "sl") && tokens[1]) {
+      const targetDir = tokens[1].replace(/^["']+|["']+$/g, "");
+      if (targetDir && targetDir !== "-" && !targetDir.startsWith("-")) {
+        activeCwd = resolvePermissionDirectory(targetDir, activeCwd);
+      }
+      continue;
+    }
+    const startIdx = SHELL_STOP_WORDS.has(cmdName) ? 1 : 0;
+    for (let i = startIdx; i < tokens.length; i += 1) {
+      const rawToken = tokens[i];
+      // Skip command verb unless it itself contains a redirection like `echo>file`.
+      if (i === 0 && !/[<>]/.test(rawToken) && !rawToken.includes("=") && !rawToken.includes("/") && !rawToken.includes("\\")) {
+        continue;
+      }
+      // Skip plain flags without `=`.
+      if (/^-[A-Za-z0-9-]+$/.test(rawToken) && !/[<>]/.test(rawToken)) continue;
+      for (const candidate of stripShellTokenPunctuation(rawToken)) {
+        const key = canonicalizeTargetForDenial(candidate, activeCwd);
+        if (key) results.add(key);
+      }
+    }
+  }
+  return [...results];
+}
+
+function resolveCommandBaseCwd(input: unknown, fallbackCwd: string): string {
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    const rawCwd = typeof rec.Cwd === "string" && rec.Cwd.trim()
+      ? rec.Cwd.trim()
+      : typeof rec.cwd === "string" && rec.cwd.trim()
+        ? rec.cwd.trim()
+        : undefined;
+    if (rawCwd) return resolvePermissionDirectory(rawCwd, fallbackCwd);
+  }
+  return fallbackCwd;
+}
+
+/**
+ * Extracts canonical target keys from permission resources and structured input fields.
+ * For shell/execute actions, parses command segments best-effort rather than treating the
+ * entire command line string as a single file path. Does not claim to detect arbitrary
+ * obfuscated or dynamically constructed shell scripts.
+ */
 export function extractCanonicalDenialTargets(
   resources: readonly string[],
   cwd: string,
   input?: unknown,
+  action?: string,
 ): string[] {
   const out = new Set<string>();
+  const normAction = action?.trim().toLowerCase() ?? "";
+  const rec = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
+  const cmdFromInput = typeof rec?.CommandLine === "string"
+    ? rec.CommandLine
+    : typeof rec?.command === "string"
+      ? rec.command
+      : "";
+  const isShellLike = normAction === "shell" || normAction === "execute" || Boolean(cmdFromInput.trim());
+  const baseCwd = isShellLike ? resolveCommandBaseCwd(input, cwd) : cwd;
+
+  if (isShellLike) {
+    if (cmdFromInput.trim()) {
+      for (const key of extractShellTargetPaths(cmdFromInput, baseCwd)) out.add(key);
+    }
+    for (const res of resources) {
+      if (cmdFromInput && res.trim() === cmdFromInput.trim()) continue;
+      // Avoid interpreting multi-word command lines passed as resources as literal file paths.
+      if (/\s/.test(res.trim()) && !fs.existsSync(resolvePermissionDirectory(res.trim(), baseCwd))) {
+        for (const key of extractShellTargetPaths(res, baseCwd)) out.add(key);
+        continue;
+      }
+      const key = canonicalizeTargetForDenial(res, baseCwd);
+      if (key) out.add(key);
+    }
+    return [...out];
+  }
+
   for (const res of resources) {
-    const key = canonicalizeTargetForDenial(res, cwd);
+    const key = canonicalizeTargetForDenial(res, baseCwd);
     if (key) out.add(key);
   }
-  if (input && typeof input === "object" && !Array.isArray(input)) {
-    const rec = input as Record<string, unknown>;
+  if (rec) {
     for (const field of PATH_INPUT_KEYS) {
       const val = rec[field];
       if (typeof val === "string") {
-        const key = canonicalizeTargetForDenial(val, cwd);
+        const key = canonicalizeTargetForDenial(val, baseCwd);
         if (key) out.add(key);
       }
     }
@@ -259,7 +383,8 @@ export function extractCanonicalDenialTargets(
 
 /**
  * Checks whether a permission request targets the same canonical resource as a
- * prior denial in this turn via a different tool, path spelling, or shell command.
+ * prior denial in this turn via a different tool, path spelling, parent-dir search,
+ * or best-effort shell command parsing.
  * Does not claim to detect arbitrary obfuscated or dynamically constructed shell scripts.
  */
 export function findCrossToolDeniedTargetMatch(
@@ -273,11 +398,17 @@ export function findCrossToolDeniedTargetMatch(
   const normAction = action.trim().toLowerCase();
   const requestMutating = isMutatingPermissionAction(normAction);
   const requestRead = READ_ACTIONS.has(normAction);
-  const requestTargets = extractCanonicalDenialTargets(resources, cwd, input);
+  const requestDirSearch = DIRECTORY_SEARCH_ACTIONS.has(normAction);
+  const requestTargets = extractCanonicalDenialTargets(resources, cwd, input, normAction);
 
   const matchesEntry = (candidateTarget: string): DeniedTargetEntry | undefined => {
     for (const [deniedKey, hit] of deniedTargets) {
-      if (!isSameOrChildPathKey(candidateTarget, deniedKey)) continue;
+      const sameOrChild = isSameOrChildPathKey(candidateTarget, deniedKey);
+      const ancestorOfDeniedRead =
+        requestDirSearch && READ_ACTIONS.has(hit.action) && isSameOrChildPathKey(deniedKey, candidateTarget);
+      if (!sameOrChild && !ancestorOfDeniedRead) continue;
+      // Searching/listing a parent directory containing a denied read target could expose it.
+      if (ancestorOfDeniedRead) return hit;
       // Exact same action class
       if (hit.action === normAction) return hit;
       // Denied mutating op blocks any subsequent mutating op (incl. shell) on same/child path.
@@ -292,25 +423,6 @@ export function findCrossToolDeniedTargetMatch(
   for (const target of requestTargets) {
     const hit = matchesEntry(target);
     if (hit) return hit;
-  }
-
-  // Best-effort check for single or chained shell commands referencing a denied path or child path.
-  if (normAction === "shell" || normAction === "execute") {
-    const rec = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
-    const cmd = typeof rec?.CommandLine === "string" ? rec.CommandLine : typeof rec?.command === "string" ? rec.command : "";
-    if (cmd.trim()) {
-      const segments = cmd.split(/(?:&&|\|\||[;|])/);
-      for (const seg of segments) {
-        const tokens = seg.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [];
-        for (const rawToken of tokens) {
-          const cleaned = rawToken.replace(/^["']+|["',;)]+$/g, "");
-          const key = canonicalizeTargetForDenial(cleaned, cwd);
-          if (!key) continue;
-          const hit = matchesEntry(key);
-          if (hit) return hit;
-        }
-      }
-    }
   }
   return undefined;
 }
@@ -361,18 +473,28 @@ function readPermissionErrorText(value: unknown): string {
   return scrubbed.length > PERMISSION_REJECTION_MESSAGE_MAX ? scrubbed.slice(0, PERMISSION_REJECTION_MESSAGE_MAX) : scrubbed;
 }
 
-/** Classifies a rejected `permission.assert()` outcome into a blocked, corrected, or declined rejection. */
+/**
+ * Classifies a rejected `permission.assert()` outcome into:
+ * - `"blocked"`: policy denial (eligible to continue other permitted work)
+ * - `"corrected"`: user rejection with feedback (eligible to continue following feedback)
+ * - `"declined"`: explicit structured `Permission.DeclinedError` for a single operation
+ *   (eligible to continue independent permitted work; denied op remains blocked)
+ * - `"unknown"`: untagged / unexpected errors (strictly fail-closed; never auto-continues)
+ */
 export function classifyPermissionAssertError(error: unknown): ClassifiedPermissionRejection {
   const root = error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
   const outer = readPermissionErrorText(root?.message);
   for (const rec of collectPermissionErrorNodes(error)) {
     const kind = [rec._tag, rec.name].map((r) => (typeof r === "string" ? TAG_KIND_MAP[r.trim().replace(/^.*\./, "")] : undefined)).find(Boolean);
     if (!kind) continue;
-    if (kind === "declined") return { kind: "declined" };
+    if (kind === "declined") {
+      const message = [rec.reason, rec.message, outer].map(readPermissionErrorText).find(Boolean);
+      return message ? { kind: "declined", message } : { kind: "declined" };
+    }
     const message = [rec[kind === "blocked" ? "reason" : "feedback"], rec.message, outer].map(readPermissionErrorText).find(Boolean);
     return message ? { kind, message } : { kind };
   }
-  return { kind: "declined" };
+  return { kind: "unknown" };
 }
 
 function permissionDenialFields(denial: RecordedPermissionDenial) {
@@ -399,6 +521,9 @@ export function buildPermissionContinuationPrompt(
   if (denial.kind === "corrected") {
     return `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText})${message ? ` with feedback: ${message}` : " without feedback"}. Follow the user's feedback and continue the task without performing the rejected action.${historyNote}`;
   }
+  if (denial.kind === "declined") {
+    return `${PERMISSION_CONTINUE_PREFIX} The user declined permission for action ${action} (tool ${tool}${targetText})${message ? ` (${message})` : ""}. This denies only that specific operation, not the whole task. Do not repeat or circumvent the declined action. Continue with the independent, permitted remaining work and report what could not be done without that permission.${historyNote}`;
+  }
   const agentText = agent ? `, active agent ${agent}` : "";
   const reasonText = message ? ` with reason: ${message}` : "";
   return `${PERMISSION_CONTINUE_PREFIX} OpenCode's permission policy denied ${action} (tool ${tool}${targetText}${agentText})${reasonText}. Do not repeat or circumvent the denied action. Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.${historyNote}`;
@@ -408,6 +533,11 @@ export function buildPermissionContinuationPrompt(
 export function buildPermissionStopNotice(denial: RecordedPermissionDenial): string {
   const { action, target, agent, message } = permissionDenialFields(denial);
   const targetText = target ? ` (${target})` : "";
-  const headline = denial.kind === "corrected" ? `The user rejected permission for ${action}${targetText}.` : `OpenCode's permission policy denied ${action}${targetText}.`;
+  const headline =
+    denial.kind === "corrected"
+      ? `The user rejected permission for ${action}${targetText}.`
+      : denial.kind === "declined"
+        ? `The user declined permission for ${action}${targetText}.`
+        : `OpenCode's permission policy denied ${action}${targetText}.`;
   return `${headline}${message ? ` Reason: ${message}` : ""} Antigravity stopped this turn.${agent ? ` Active agent: ${agent}.` : ""} Send a follow-up message to continue or switch agents.`;
 }

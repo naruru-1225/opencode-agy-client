@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +6,7 @@ import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Finish
 import type { Plugin } from "@opencode/plugin";
 import {
   AcpProcess, FALLBACK_MODELS, buildModelCatalog, resolveAcpModelTarget,
-  type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
+  readAcpPermissionOptions, type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
 import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
@@ -77,6 +77,19 @@ interface AgyBridgeOptions {
 }
 interface QuotaBridgeStatusInfo { readonly enabled: boolean; readonly active: boolean; readonly port?: number; readonly url?: string; readonly requestedPort?: number; readonly fallback?: boolean; }
 interface PermissionWaitLogEntry { readonly tool: string; readonly durationMs: number; readonly outcome: "allowed" | "denied" | "cancelled"; }
+interface PendingPermissionWait {
+  readonly sessionID: string;
+  readonly acpSessionId: string;
+  readonly toolCallId: string;
+  readonly requestDigest: string;
+  readonly policyRevision: number;
+  readonly bindingNonce: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+  requestID?: string;
+  cancel: () => void;
+}
+interface CancelledPermissionWait extends Omit<PendingPermissionWait, "requestID" | "cancel"> { readonly expiresAt: number; }
 interface ResolvedQuestionResult { readonly action: "accept" | "cancel"; readonly items: readonly ResolvedQuestionItem[]; }
 interface ActiveNativeToolState {
   readonly displayName: string; readonly isCodeMode: boolean; title?: string; readonly rawQuestions?: readonly string[];
@@ -125,6 +138,9 @@ const KEY_PREFIX = {
   instructions: "opencode-agy-client:instructions:", date: "opencode-agy-client:date:", history: "opencode-agy-client:history:",
   permWait: "opencode-agy-client:permission-waits:", catalogConn: "opencode-agy-client:catalog-connection:v1:",
 } as const;
+const ACP_PERMISSION_METADATA_KEY = "opencodeAgyClientPermission";
+const CANCELLED_PERMISSION_TOMBSTONE_TTL_MS = 60_000;
+const MAX_PERMISSION_REQUEST_BYTES = 128 * 1024;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
@@ -167,6 +183,23 @@ interface ParkedProcessEntry {
   readonly lastContextUsed?: number; readonly lastActiveAt: number; readonly mcpSignature?: string;
 }
 const computeMcpServersSignature = (servers: readonly AcpMcpServer[]) => createHash("sha256").update(JSON.stringify(servers)).digest("hex");
+function snapshotAcpPermissionRequest(value: unknown): AcpPermissionRequestParams | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_PERMISSION_REQUEST_BYTES) return undefined;
+    const snapshot: unknown = JSON.parse(serialized);
+    return snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
+      ? snapshot as AcpPermissionRequestParams
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const permissionWaitKey = (sessionID: string, bindingNonce: string) => JSON.stringify([sessionID, bindingNonce]);
+const permissionCallKey = (sessionID: string, acpSessionId: string, toolCallId: string) => JSON.stringify([sessionID, acpSessionId, toolCallId]);
+const permissionRequestDigest = (value: unknown) =>
+  createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
 const handoverRegistry = new Map<string, { readonly entries: ParkedProcessEntry[]; timer?: ReturnType<typeof setTimeout>; readonly dispose: () => Promise<void> }>();
 
 const canonicalPathForCompare = (dir: string): string => {
@@ -636,7 +669,10 @@ export class AgySessionBridge {
   private catalogReloadChain: Promise<void> = Promise.resolve();
   private readonly connectionCatalogCache = new Map<string, readonly AcpDiscoveredModel[]>();
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
-  private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly cancel: () => void }>();
+  private pendingPermissions = new Map<symbol, PendingPermissionWait>();
+  private readonly cancelledPermissionWaits = new Map<string, CancelledPermissionWait>();
+  private readonly permissionPolicyRevisions = new Map<string, number>();
+  private readonly activePermissionCalls = new Set<string>();
   private readonly pendingForks = new Map<string, Promise<void>>();
   private readonly deletedSessionIds = new Set<string>();
   private activeTurnSlots = 0;
@@ -1491,10 +1527,43 @@ export class AgySessionBridge {
   }
 
   private async handlePermissionRequest(s: BridgeSession, params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params.options ?? [];
-    const allowOpt = opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind === "allow_always") ?? opts.find((o) => o.optionId.toLowerCase().includes("allow"));
-    const denyOpt = opts.find((o) => o.kind === "reject_once") ?? opts.find((o) => o.kind === "reject_always") ?? opts.find((o) => /reject|deny/i.test(o.optionId));
+    const snapshot = snapshotAcpPermissionRequest(params);
+    if (!snapshot) return { outcome: "cancelled" };
+    params = snapshot;
+    const opts = readAcpPermissionOptions(params);
+    const acpSessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+    const toolCallId = typeof params.toolCall?.toolCallId === "string" ? params.toolCall.toolCallId.trim() : "";
+    if (!acpSessionId || !toolCallId || (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId) || opts.length === 0) {
+      return { outcome: "cancelled" };
+    }
+    const callKey = permissionCallKey(s.sessionID, acpSessionId, toolCallId);
+    if (this.activePermissionCalls.has(callKey) || this.wasPermissionCallCancelledRecently(s.sessionID, acpSessionId, toolCallId)) {
+      return { outcome: "cancelled" };
+    }
+    this.activePermissionCalls.add(callKey);
+    try {
+      return await this.handleBoundPermissionRequest(s, params, opts, acpSessionId, toolCallId);
+    } finally {
+      this.activePermissionCalls.delete(callKey);
+    }
+  }
+
+  private async handleBoundPermissionRequest(
+    s: BridgeSession,
+    params: AcpPermissionRequestParams,
+    opts: ReturnType<typeof readAcpPermissionOptions>,
+    acpSessionId: string,
+    toolCallId: string,
+  ): Promise<AcpPermissionOutcome> {
+    const allowOpt = opts.find((o) => o.kind === "allow_once");
+    const denyOpt = opts.find((o) => o.kind === "reject_once");
     const rawTool = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown"), rawKind = String(params.toolCall?.kind ?? "").toLowerCase();
+    // The available ACP location/input fields do not yet prove the exact source
+    // and destination revisions for native delete/move operations. Do not turn
+    // their one-shot callback into an edit authorization until that binding exists.
+    if (rawKind === "delete" || rawKind === "move") {
+      return denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" };
+    }
     const { effectiveName, effectiveInput, unwrapped } = unwrapLazyMcpToolCall(rawTool, params.toolCall?.rawInput);
     const inputObj = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput) ? (effectiveInput as Record<string, unknown>) : undefined;
     const codeMode = isCodeModeToolName(effectiveName), skillTool = isOpenCodeSkillToolName(effectiveName);
@@ -1562,25 +1631,87 @@ export class AgySessionBridge {
     if (resources.length === 0) resources.push(baseTitle);
 
     const displayName = normalizeToolDisplayName(unwrapped ? effectiveName : String(params.toolCall?.name ?? ""), typeof params.toolCall?.kind === "string" ? params.toolCall.kind : undefined);
-    if (this.disposed) return { outcome: "cancelled" };
+    if (!allowOpt) return denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" };
+    if (this.disposed || s.deleted) return { outcome: "cancelled" };
     const token = Symbol("acp-permission"), assertedAt = Date.now();
-    const assertP = this.ctx.permission.assert({
-      sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r)), ...(save?.length ? { save } : {}),
-      metadata: { tool: effectiveName, title: scrubSecrets(title), ...(warningText ? { securityWarning: warningText } : {}), ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }) },
+    const boundAcpSessionId = s.acpSessionId, activeTurn = s.activeTurn;
+    const policyRevision = this.permissionPolicyRevisionFor(s.sessionID);
+    const bindingNonce = randomUUID();
+    const assertionResources = resources.map((resource) => scrubSecrets(resource));
+    const getApprovalSnapshot = () => ({
+      openCodeSessionID: s.sessionID,
+      acpSessionId,
+      toolCallId,
+      rawTool,
+      effectiveTool: effectiveName,
+      toolKind: rawKind,
+      input: effectiveInput ?? null,
+      locations: params.toolCall?.locations ?? [],
+      action: mappedAction,
+      resources: assertionResources,
+      savePatterns: save ?? [],
+      permissionTitle: scrubSecrets(title),
+      securityWarnings: warnings,
+      hasSecurityWarning: hasWarning,
+      agent: s.agent,
+      cwd: canonicalPathForCompare(s.cwd),
+      policyRevision,
+      options: opts.map((option) => ({ optionId: option.optionId, kind: option.kind ?? null })),
     });
+    const requestDigest = permissionRequestDigest(getApprovalSnapshot());
+    const isApprovalCurrent = () =>
+      !this.disposed &&
+      !s.deleted &&
+      this.sessions.get(s.sessionID) === s &&
+      s.acpSessionId === boundAcpSessionId &&
+      (!boundAcpSessionId || boundAcpSessionId === acpSessionId) &&
+      s.activeTurn === activeTurn &&
+      (!activeTurn || (!activeTurn.cancelled && !activeTurn.abortedOnApiError)) &&
+      this.permissionPolicyRevisionFor(s.sessionID) === policyRevision &&
+      permissionRequestDigest(getApprovalSnapshot()) === requestDigest;
+    let entry!: PendingPermissionWait;
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (outcome: AcpPermissionOutcome) => {
         if (settled) return;
         settled = true; this.pendingPermissions.delete(token); clearTimeout(timer);
+        if (outcome.outcome === "cancelled") {
+          this.rememberCancelledPermissionWait(entry);
+          void this.rejectOpenCodePermissionWait(entry, "ACP permission approval expired or was cancelled.");
+        }
         this.recordPermissionWait(s, scrubSecrets(displayName).slice(0, 120), Date.now() - assertedAt, outcome.outcome === "cancelled" ? "cancelled" : denyOpt && outcome.optionId === denyOpt.optionId ? "denied" : "allowed");
         resolve(outcome);
       };
-      this.pendingPermissions.set(token, { sessionID: s.sessionID, cancel: () => finish({ outcome: "cancelled" }) });
+      entry = {
+        sessionID: s.sessionID,
+        acpSessionId,
+        toolCallId,
+        requestDigest,
+        policyRevision,
+        bindingNonce,
+        action: mappedAction,
+        resources: assertionResources,
+        cancel: () => finish({ outcome: "cancelled" }),
+      };
+      this.pendingPermissions.set(token, entry);
       timer = setTimeout(() => finish({ outcome: "cancelled" }), REVERSE_REQUEST_TIMEOUT_MS); timer.unref?.();
+      const assertP = Promise.resolve().then(() => {
+        if (settled || !isApprovalCurrent()) throw new Error("ACP permission approval expired or became stale.");
+        return this.ctx.permission.assert({
+          sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: assertionResources, ...(save?.length ? { save } : {}),
+          metadata: {
+            tool: effectiveName,
+            title: scrubSecrets(title),
+            [ACP_PERMISSION_METADATA_KEY]: { acpSessionId, toolCallId, requestDigest, policyRevision, bindingNonce },
+            ...(warningText ? { securityWarning: warningText } : {}),
+            ...(codeMode ? { readOnly: true, network: true } : { rawInput: scrubUnknownValue(normalizeToolInput(effectiveInput, displayName), true) }),
+          },
+        });
+      });
       assertP.then(
-        () => finish(allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "cancelled" }),
+        () => finish(isApprovalCurrent() ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "cancelled" }),
         (err: unknown) => {
+          if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
           const classified = classifyPermissionAssertError(err);
           if (s.activeTurn) {
             s.activeTurn.lastPermissionDenial = {
@@ -1593,6 +1724,111 @@ export class AgySessionBridge {
         },
       );
     });
+  }
+
+  private permissionPolicyRevisionFor(sessionID: string): number { return this.permissionPolicyRevisions.get(sessionID) ?? 0; }
+
+  private wasPermissionCallCancelledRecently(sessionID: string, acpSessionId: string, toolCallId: string): boolean {
+    const now = Date.now();
+    let cancelled = false;
+    for (const [key, entry] of this.cancelledPermissionWaits) {
+      if (entry.expiresAt <= now) { this.cancelledPermissionWaits.delete(key); continue; }
+      if (entry.sessionID === sessionID && entry.acpSessionId === acpSessionId && entry.toolCallId === toolCallId) cancelled = true;
+    }
+    return cancelled;
+  }
+
+  /** Invalidate only outstanding approvals; no decision is cached for later ACP calls. */
+  invalidatePendingPermissionApprovals(sessionID?: string): void {
+    const affected = sessionID
+      ? [sessionID]
+      : [...new Set([...this.sessions.keys(), ...[...this.pendingPermissions.values()].map((entry) => entry.sessionID)])];
+    for (const sid of affected) this.permissionPolicyRevisions.set(sid, this.permissionPolicyRevisionFor(sid) + 1);
+    this.cancelPendingPermissions(sessionID);
+  }
+
+  handlePermissionAsked(event: { readonly type: string; readonly data?: Record<string, unknown> }): void {
+    if (event?.type !== "permission.asked") return;
+    const data = event.data;
+    const sessionID = typeof data?.sessionID === "string" ? data.sessionID : "";
+    const requestID = typeof data?.id === "string" ? data.id : typeof data?.requestID === "string" ? data.requestID : "";
+    const metadata = data?.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata)
+      ? data.metadata as Record<string, unknown>
+      : undefined;
+    const binding = metadata?.[ACP_PERMISSION_METADATA_KEY];
+    if (!sessionID || !requestID || binding === undefined) return;
+    if (!binding || typeof binding !== "object" || Array.isArray(binding)) {
+      void this.ctx.permission.reply({
+        sessionID,
+        requestID,
+        decision: "reject",
+        message: "Malformed Antigravity ACP permission binding.",
+      }).catch(() => {});
+      return;
+    }
+    const pending = [...this.pendingPermissions.values()].find((entry) =>
+      entry.sessionID === sessionID && this.permissionEventMatches(data!, binding, entry));
+    if (pending) {
+      if (!pending.requestID) { pending.requestID = requestID; return; }
+      if (pending.requestID === requestID) return;
+      void this.ctx.permission.reply({
+        sessionID,
+        requestID,
+        decision: "reject",
+        message: "This Antigravity ACP permission request was already bound to another host approval.",
+      }).catch(() => {});
+      return;
+    }
+    const bindingNonce = (binding as Record<string, unknown>).bindingNonce;
+    const cancelled = typeof bindingNonce === "string"
+      ? this.cancelledPermissionWaits.get(permissionWaitKey(sessionID, bindingNonce))
+      : undefined;
+    const isCancelled = Boolean(cancelled && cancelled.expiresAt > Date.now() && this.permissionEventMatches(data!, binding, cancelled));
+    void this.ctx.permission.reply({
+      sessionID,
+      requestID,
+      decision: "reject",
+      message: isCancelled
+        ? "This Antigravity ACP permission request is no longer active."
+        : "This Antigravity ACP permission request is not bound to an active operation.",
+    }).catch(() => {});
+  }
+
+  private permissionEventMatches(
+    data: Record<string, unknown>,
+    bindingValue: unknown,
+    expected: Pick<PendingPermissionWait, "acpSessionId" | "toolCallId" | "requestDigest" | "policyRevision" | "bindingNonce" | "action" | "resources">,
+  ): boolean {
+    if (!bindingValue || typeof bindingValue !== "object" || Array.isArray(bindingValue)) return false;
+    const binding = bindingValue as Record<string, unknown>;
+    return binding.acpSessionId === expected.acpSessionId &&
+      binding.toolCallId === expected.toolCallId &&
+      binding.requestDigest === expected.requestDigest &&
+      binding.policyRevision === expected.policyRevision &&
+      binding.bindingNonce === expected.bindingNonce &&
+      data.action === expected.action &&
+      Array.isArray(data.resources) &&
+      data.resources.every((resource) => typeof resource === "string") &&
+      JSON.stringify(data.resources) === JSON.stringify(expected.resources);
+  }
+
+  private rememberCancelledPermissionWait(entry: PendingPermissionWait): void {
+    const now = Date.now();
+    for (const [key, value] of this.cancelledPermissionWaits) if (value.expiresAt <= now) this.cancelledPermissionWaits.delete(key);
+    const key = permissionWaitKey(entry.sessionID, entry.bindingNonce);
+    const { requestID: _requestID, cancel: _cancel, ...binding } = entry;
+    this.cancelledPermissionWaits.set(key, { ...binding, expiresAt: now + CANCELLED_PERMISSION_TOMBSTONE_TTL_MS });
+    while (this.cancelledPermissionWaits.size > 256) this.cancelledPermissionWaits.delete(this.cancelledPermissionWaits.keys().next().value!);
+  }
+
+  private async rejectOpenCodePermissionWait(entry: PendingPermissionWait, message: string): Promise<void> {
+    if (!entry.requestID) return;
+    await this.ctx.permission.reply({
+      sessionID: entry.sessionID,
+      requestID: entry.requestID,
+      decision: "reject",
+      message,
+    }).catch(() => {});
   }
 
   private cancelPendingPermissions(sid?: string) { for (const e of [...this.pendingPermissions.values()]) if (!sid || e.sessionID === sid) e.cancel(); }
@@ -1990,6 +2226,7 @@ export class AgySessionBridge {
     this.pendingCommandReplies.delete(sessionID);
     this.deletedSessionIds.delete(sessionID); this.deletedSessionIds.add(sessionID);
     while (this.deletedSessionIds.size > 512) this.deletedSessionIds.delete(this.deletedSessionIds.values().next().value!);
+    this.permissionPolicyRevisions.delete(sessionID);
     const s = this.sessions.get(sessionID);
     if (s) s.deleted = true;
     await this.pendingForks.get(sessionID)?.catch(() => {});
@@ -2005,7 +2242,7 @@ export class AgySessionBridge {
     if (this.disposePromise) return allowHandover ? this.disposePromise : this.disposePromise.then(() => clearReloadHandoverForLocation(this.defaultCwd).catch(() => {}));
     this.disposed = true; this.pendingCatalogReprobe = false;
     this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed")); this.disposeAbort.abort();
-    for (const m of [this.pendingForks, this.deletedSessionIds, this.pendingCommandReplies, this.recentAutoTitles, this.recentUserRenames] as const) m.clear();
+    for (const m of [this.pendingForks, this.deletedSessionIds, this.pendingCommandReplies, this.recentAutoTitles, this.recentUserRenames, this.cancelledPermissionWaits, this.permissionPolicyRevisions, this.activePermissionCalls] as const) m.clear();
     for (const w of this.turnSlotWaiters.splice(0)) { w.cleanup(); w.reject(new Error("opencode-agy-client plugin was disposed")); }
     this.cancelPendingPermissions(); clearInterval(this.reaperTimer); this.reaperTimer = undefined;
     this.disposePromise = (async () => {
@@ -2234,6 +2471,8 @@ export class AgySessionBridge {
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
+    // ACP session/update is post-dispatch telemetry only; permission is granted only
+    // by the request_permission response path above.
     s.lastActivityAt = Date.now();
     const kind = update.sessionUpdate;
     if (kind === "session_info_update" && typeof update.title === "string") {

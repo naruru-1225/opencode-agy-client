@@ -505,7 +505,7 @@ export default Plugin.define({
               "credential.switched", "credential.updated", "session.execution.interrupted", "session.execution.failed",
               "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
               "session.revert.staged", "session.revert.cleared", "session.revert.committed", "session.forked", "session.moved",
-              "form.replied", "form.cancelled", "mcp.status.changed", "location.shutdown",
+              "form.replied", "form.cancelled", "permission.asked", "mcp.status.changed", "location.shutdown",
             ],
             signal: lifecycleAbort.signal,
           });
@@ -517,6 +517,7 @@ export default Plugin.define({
             } else if (evt.type === "websearch.updated") {
               await bridge.refreshCodeModeWebsearchState().catch(() => {});
             } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
+              bridge.invalidatePendingPermissionApprovals();
               await subagentBroker?.handleEvent(evt).catch(() => {});
               if (evt.type === "config.updated") await bridge.refreshCodeModeWebsearchState().catch(() => {});
             } else if (evt.type === "mcp.status.changed") {
@@ -524,7 +525,10 @@ export default Plugin.define({
               bridge.invalidateCodeModeMcpTools((typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined);
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
+            } else if (evt.type === "permission.asked") {
+              try { bridge.handlePermissionAsked(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {
+              bridge.invalidatePendingPermissionApprovals();
               await reconcileProviderAuthActivation({ refreshCredentials: true, integrationID: typeof evt?.data?.integrationID === "string" ? evt.data.integrationID : undefined });
             } else {
               const data = (evt as any)?.data, sid = data?.sessionID;
@@ -533,12 +537,25 @@ export default Plugin.define({
                 await subagentBroker?.handleEvent(evt);
                 const t = evt.type;
                 if (t === "session.deleted") await bridge.deleteSession(sid);
-                else if (t === "session.archived" || (t === "session.model.selected" && data?.model?.providerID !== ACP_PROVIDER_ID)) await bridge.disposeSessionProcess(sid);
+                else if (t === "session.agent.selected") bridge.invalidatePendingPermissionApprovals(sid);
+                else if (t === "session.model.selected") {
+                  bridge.invalidatePendingPermissionApprovals(sid);
+                  if (data?.model?.providerID !== ACP_PROVIDER_ID) await bridge.disposeSessionProcess(sid);
+                }
                 else if (t === "session.renamed") bridge.handleSessionRenamed(sid, data?.title);
-                else if (t === "session.revert.staged" || t === "session.revert.cleared") bridge.markRevertStaged(sid, t === "session.revert.staged");
-                else if (t === "session.revert.committed") await bridge.handleRevertCommitted(sid);
+                else if (t === "session.revert.staged" || t === "session.revert.cleared") {
+                  bridge.invalidatePendingPermissionApprovals(sid);
+                  bridge.markRevertStaged(sid, t === "session.revert.staged");
+                }
+                else if (t === "session.revert.committed") {
+                  bridge.invalidatePendingPermissionApprovals(sid);
+                  await bridge.handleRevertCommitted(sid);
+                }
                 else if (t === "session.forked") await bridge.handleSessionForked(sid, data);
-                else if (t === "session.moved") await bridge.handleSessionMoved(sid, data?.location?.directory);
+                else if (t === "session.moved") {
+                  bridge.invalidatePendingPermissionApprovals(sid);
+                  await bridge.handleSessionMoved(sid, data?.location?.directory);
+                }
                 else if ((t === "session.execution.interrupted" || t === "session.execution.failed") && bridge.hasSession(sid)) {
                   await bridge.handleInterrupt(sid, t === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
                 }

@@ -9,6 +9,7 @@ import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { Model } from "@opencode/plugin";
 import { Schema } from "effect";
+import { readAcpPermissionOptions, validateAcpPermissionOutcome } from "../src/acp-client.js";
 import plugin from "../src/index.js";
 import {
   CODE_MODE_TIMEOUT_MS,
@@ -1247,6 +1248,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         const s = (bridge as any).getOrCreateSession("ses_perm");
         s.cwd = directory;
         s.agent = "build";
+        s.acpSessionId = "acp-1";
         const permOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }];
 
         await (bridge as any).handlePermissionRequest(s, {
@@ -7807,9 +7809,8 @@ describe("scoped permission save patterns", () => {
     }
   });
 
-  test("routes ACP delete and move permission requests through the host edit assertion and rejects denied requests", async () => {
+  test("fails closed on ACP native delete and move callbacks before host permission or interaction forms", async () => {
     const asserted: any[] = [];
-    let rejectPermission = false;
     const directory = process.cwd();
     const bridge = new AgySessionBridge(
       {
@@ -7818,7 +7819,6 @@ describe("scoped permission save patterns", () => {
         permission: {
           assert: async (req: any) => {
             asserted.push(req);
-            if (rejectPermission) throw new Error("Permission denied: edit");
           },
         },
         provider: { reload: async () => {} },
@@ -7832,6 +7832,7 @@ describe("scoped permission save patterns", () => {
       const s = (bridge as any).getOrCreateSession("ses_acp_mutation_permission");
       s.cwd = directory;
       s.agent = "build";
+      s.acpSessionId = "acp-mutation";
       const options = [
         { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
         { optionId: "reject_once", kind: "reject_once", name: "Reject" },
@@ -7852,16 +7853,10 @@ describe("scoped permission save patterns", () => {
             rawInput: { path: target },
           },
         });
-        expect(outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
-        expect(asserted.at(-1)).toMatchObject({
-          action: "edit",
-          resources: [target],
-          metadata: { tool: kind },
-        });
-        expect("save" in asserted.at(-1)).toBe(false);
+        expect(outcome).toEqual({ outcome: "selected", optionId: "reject_once" });
+        expect(asserted).toHaveLength(0);
       }
 
-      rejectPermission = true;
       const denied = await (bridge as any).handlePermissionRequest(s, {
         sessionId: "acp-mutation",
         options,
@@ -7874,7 +7869,7 @@ describe("scoped permission save patterns", () => {
         },
       });
       expect(denied).toEqual({ outcome: "selected", optionId: "reject_once" });
-      expect(asserted.at(-1).action).toBe("edit");
+      expect(asserted).toHaveLength(0);
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -7903,6 +7898,7 @@ describe("scoped permission save patterns", () => {
       const s = (bridge as any).getOrCreateSession("ses_save");
       s.cwd = directory;
       s.agent = "build";
+      s.acpSessionId = "acp-1";
       s.resolvedOpenCodeSkills = [{ id: "commit", name: "Git Commit", description: "Commit helper", content: "body" }];
 
       // Note allow_always listed BEFORE allow_once to verify allow_once is always preferred
@@ -7927,6 +7923,23 @@ describe("scoped permission save patterns", () => {
           _meta: { "agy.security.warning": true },
         },
       ];
+
+      const assertionCountBeforePersistentOnly = asserted.length;
+      const persistentOnly = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: [{ optionId: "allow_always", kind: "allow_always", name: "Always allow" }],
+        toolCall: { toolCallId: "persistent-only", kind: "edit", name: "edit", rawInput: { path: "src/app.ts" } },
+      });
+      expect(persistentOnly).toEqual({ outcome: "cancelled" });
+      expect(asserted).toHaveLength(assertionCountBeforePersistentOnly);
+
+      const unknownOptionKinds = await (bridge as any).handlePermissionRequest(s, {
+        sessionId: "acp-1",
+        options: [{ optionId: "allow-ish", kind: "unknown", name: "Allow-ish" }],
+        toolCall: { toolCallId: "unknown-option", kind: "edit", name: "edit", rawInput: { path: "src/app.ts" } },
+      });
+      expect(unknownOptionKinds).toEqual({ outcome: "cancelled" });
+      expect(asserted).toHaveLength(assertionCountBeforePersistentOnly);
 
       // 1. Clean ACP shell command (CommandLine + in-workspace Cwd) -> safe command-prefix save + allow_once outcome
       const shellOutcome = await (bridge as any).handlePermissionRequest(s, {
@@ -8101,6 +8114,127 @@ describe("scoped permission save patterns", () => {
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
+  });
+
+  test("expires a permission decision on policy change and rejects only its bound host request", async () => {
+    const asserted: any[] = [], replied: any[] = [];
+    let resolveAssert!: () => void;
+    const assertWait = new Promise<void>((resolve) => { resolveAssert = resolve; });
+    const directory = process.cwd();
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_permission_expiry" } },
+        storage: createReloadTestStorage(),
+        permission: {
+          assert: async (req: any) => { asserted.push(req); await assertWait; },
+          reply: async (req: any) => { replied.push(req); },
+        },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_permission_expiry" } }) },
+      } as any,
+      directory,
+      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+    );
+
+    try {
+      const s = (bridge as any).getOrCreateSession("ses_permission_expiry");
+      s.cwd = directory;
+      s.agent = "build";
+      s.acpSessionId = "acp-expiry";
+      const request = {
+        sessionId: "acp-expiry",
+        options: [
+          { optionId: "once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject", kind: "reject_once", name: "Reject" },
+        ],
+        toolCall: { toolCallId: "call-expiry-1", kind: "edit", name: "edit", rawInput: { path: "src/app.ts" } },
+      };
+      const pending = (bridge as any).handlePermissionRequest(s, request);
+      await Promise.resolve();
+      expect(asserted).toHaveLength(1);
+      const binding = asserted[0].metadata.opencodeAgyClientPermission;
+      expect(binding).toMatchObject({ acpSessionId: "acp-expiry", toolCallId: "call-expiry-1" });
+      expect(binding.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(binding.bindingNonce).toMatch(/^[0-9a-f-]{36}$/);
+      expect(await (bridge as any).handlePermissionRequest(s, request)).toEqual({ outcome: "cancelled" });
+      expect(asserted).toHaveLength(1);
+
+      (bridge as any).handlePermissionAsked({
+        type: "permission.asked",
+        data: { id: "perm-forged-1", sessionID: "ses_permission_expiry", action: asserted[0].action, resources: ["forged-resource"], metadata: asserted[0].metadata },
+      });
+      expect(replied).toEqual([{
+        sessionID: "ses_permission_expiry",
+        requestID: "perm-forged-1",
+        decision: "reject",
+        message: "This Antigravity ACP permission request is not bound to an active operation.",
+      }]);
+      (bridge as any).handlePermissionAsked({
+        type: "permission.asked",
+        data: { id: "perm-bound-1", sessionID: "ses_permission_expiry", action: asserted[0].action, resources: asserted[0].resources, metadata: asserted[0].metadata },
+      });
+      (bridge as any).invalidatePendingPermissionApprovals("ses_permission_expiry");
+      expect(await pending).toEqual({ outcome: "cancelled" });
+      expect(replied).toEqual([
+        {
+          sessionID: "ses_permission_expiry",
+          requestID: "perm-forged-1",
+          decision: "reject",
+          message: "This Antigravity ACP permission request is not bound to an active operation.",
+        },
+        {
+          sessionID: "ses_permission_expiry",
+          requestID: "perm-bound-1",
+          decision: "reject",
+          message: "ACP permission approval expired or was cancelled.",
+        },
+      ]);
+      expect(await (bridge as any).handlePermissionRequest(s, request)).toEqual({ outcome: "cancelled" });
+      expect(asserted).toHaveLength(1);
+
+      resolveAssert();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(replied).toHaveLength(2);
+    } finally {
+      resolveAssert();
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("validates ACP permission outcomes against exact one-shot option IDs", () => {
+    const params = {
+      sessionId: "acp-validation",
+      toolCall: { toolCallId: "call-validation", kind: "edit" },
+      options: [
+        { optionId: "allow-once", kind: "allow_once" },
+        { optionId: "reject-once", kind: "reject_once" },
+        { optionId: "allow-always", kind: "allow_always" },
+      ],
+    };
+    expect(readAcpPermissionOptions(params)).toHaveLength(3);
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow-once" })).toEqual({
+      outcome: "selected",
+      optionId: "allow-once",
+    });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "reject-once" })).toEqual({
+      outcome: "selected",
+      optionId: "reject-once",
+    });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow-always" })).toEqual({ outcome: "cancelled" });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow" })).toEqual({ outcome: "cancelled" });
+    expect(validateAcpPermissionOutcome({ ...params, options: [{ optionId: "same", kind: "allow_once" }, { optionId: "same", kind: "reject_once" }] }, {
+      outcome: "selected",
+      optionId: "same",
+    })).toEqual({ outcome: "cancelled" });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow-once", _meta: { persistent: true } })).toEqual({
+      outcome: "selected",
+      optionId: "allow-once",
+    });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow-always" })).toEqual({ outcome: "cancelled" });
+    expect(validateAcpPermissionOutcome(params, { outcome: "selected", optionId: "allow-once" })).not.toEqual({
+      outcome: "selected",
+      optionId: "allow-always",
+    });
   });
 });
 

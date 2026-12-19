@@ -902,11 +902,12 @@ describe("session-bridge worktree integration", () => {
       const bridge = new AgySessionBridge(ctx, root, { disableHandover: true, codeMode: { enabled: false }, skills: false });
       try {
         const session = (bridge as any).getOrCreateSession("ses_perm");
+        let permissionCallSequence = 0;
         const ask = (tool: string, args: unknown) =>
           (bridge as any).handlePermissionRequest(session, {
             sessionId: "acp_1",
             toolCall: {
-              toolCallId: `p-${tool}`,
+              toolCallId: `p-${permissionCallSequence++}-${tool}`,
               name: `mcp_opencode-worktree_${tool}`,
               title: "Run call_mcp_tool",
               rawInput: args,

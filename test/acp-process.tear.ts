@@ -112,6 +112,16 @@ function handle(message) {
           { optionId: "reject", name: "Reject", kind: "reject_once" }
         ]
       };
+    } else if (params.kind === "persistentPermission") {
+      method = "session/request_permission";
+      reqParams = {
+        sessionId: "s1",
+        toolCall: { toolCallId: "call_persistent_perm", title: "Run command" },
+        options: [
+          { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
+          { optionId: "reject-always", name: "Always reject", kind: "reject_always" }
+        ]
+      };
     } else if (params.kind === "elicitation") {
       method = "elicitation/create";
       reqParams = {
@@ -387,6 +397,16 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           "unsupported-method-reply-exact",
           `unexpected unsupported reply: ${JSON.stringify(unsupportedFallback?.reply)}`,
         );
+        const persistentFallback = await sendServerRequest("persistentPermission");
+        assert(
+          sameJson(persistentFallback?.reply, {
+            jsonrpc: "2.0",
+            id: persistentFallback?.serverId,
+            result: { outcome: { outcome: "cancelled" } },
+          }),
+          "persistent-only-permission-fallback-cancels",
+          `persistent-only permission was not cancelled: ${JSON.stringify(persistentFallback?.reply)}`,
+        );
 
         rebind(
           "server-requests",
@@ -422,6 +442,28 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           }),
           "unsupported-method-reply-exact-with-callbacks",
           `unexpected unsupported callback reply: ${JSON.stringify(unsupportedCallback?.reply)}`,
+        );
+        rebind("persistent-option-callback", async () => ({ outcome: "selected", optionId: "allow-always" }));
+        const persistentCallback = await sendServerRequest("persistentPermission");
+        assert(
+          sameJson(persistentCallback?.reply, {
+            jsonrpc: "2.0",
+            id: persistentCallback?.serverId,
+            result: { outcome: { outcome: "cancelled" } },
+          }),
+          "persistent-option-callback-cancels",
+          `persistent option callback was not cancelled: ${JSON.stringify(persistentCallback?.reply)}`,
+        );
+        rebind("unknown-option-callback", async () => ({ outcome: "selected", optionId: "not-listed" }));
+        const unknownOptionCallback = await sendServerRequest("permission");
+        assert(
+          sameJson(unknownOptionCallback?.reply, {
+            jsonrpc: "2.0",
+            id: unknownOptionCallback?.serverId,
+            result: { outcome: { outcome: "cancelled" } },
+          }),
+          "unknown-option-callback-cancels",
+          `unknown option callback was not cancelled: ${JSON.stringify(unknownOptionCallback?.reply)}`,
         );
       } catch (err) {
         if (app.disposed || app.proc.isClosed) return;

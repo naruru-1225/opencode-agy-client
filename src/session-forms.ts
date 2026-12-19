@@ -1,4 +1,4 @@
-import type { AcpElicitationRequestParams, AcpPermissionRequestParams } from "./acp-client.js";
+import { isAcpInteractionPermissionRequest, type AcpElicitationRequestParams, type AcpPermissionRequestParams } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
 
 export interface ResolvedQuestionItem { readonly question: string; readonly answers: readonly string[]; }
@@ -139,6 +139,5 @@ export const formatQuestionAnswersMarkdown = (items: readonly ResolvedQuestionIt
   items.length === 0 ? "" : formatPairs(items, true).map(([q, a]) => `> ${q}  \n> **${a}**`).join("\n>\n");
 
 export function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
-  const opts = params.options ?? [];
-  return opts.length > 0 && (/^interaction_/i.test(String(params.toolCall?.toolCallId ?? "")) || opts.some((o) => /^interaction_/i.test(o.optionId)));
+  return isAcpInteractionPermissionRequest(params);
 }

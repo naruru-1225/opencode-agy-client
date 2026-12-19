@@ -22,7 +22,7 @@ export interface AcpDiscoveredModel {
   readonly variants: readonly AcpModelVariant[]; readonly defaultAcpModelId: string;
   readonly contextLimit?: number; readonly deprecated?: boolean;
 }
-interface AcpPermissionOption { readonly optionId: string; readonly name?: string; readonly kind?: string; readonly _meta?: Record<string, unknown>; }
+export interface AcpPermissionOption { readonly optionId: string; readonly name?: string; readonly kind?: string; readonly _meta?: Record<string, unknown>; }
 export interface AcpPermissionRequestParams {
   readonly sessionId?: string;
   readonly toolCall?: {
@@ -32,6 +32,57 @@ export interface AcpPermissionRequestParams {
   readonly options?: ReadonlyArray<AcpPermissionOption>;
 }
 export type AcpPermissionOutcome = { readonly outcome: "selected"; readonly optionId: string } | { readonly outcome: "cancelled" };
+const CANCELLED_PERMISSION_OUTCOME: AcpPermissionOutcome = Object.freeze({ outcome: "cancelled" });
+
+/** Read only unambiguous, well-formed ACP permission options from untrusted wire input. */
+export function readAcpPermissionOptions(value: unknown): readonly AcpPermissionOption[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const raw = (value as { readonly options?: unknown }).options;
+  if (!Array.isArray(raw)) return [];
+  const valid = raw.flatMap((item): AcpPermissionOption[] => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const option = item as Record<string, unknown>;
+    if (typeof option.optionId !== "string" || !option.optionId.trim()) return [];
+    return [{
+      optionId: option.optionId,
+      ...(typeof option.name === "string" ? { name: option.name } : {}),
+      ...(typeof option.kind === "string" ? { kind: option.kind } : {}),
+      ...(option._meta && typeof option._meta === "object" && !Array.isArray(option._meta)
+        ? { _meta: option._meta as Record<string, unknown> }
+        : {}),
+    }];
+  });
+  const counts = new Map<string, number>();
+  for (const option of valid) counts.set(option.optionId, (counts.get(option.optionId) ?? 0) + 1);
+  return valid.filter((option) => counts.get(option.optionId) === 1);
+}
+
+export function isAcpInteractionPermissionRequest(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const params = value as AcpPermissionRequestParams;
+  const options = readAcpPermissionOptions(params);
+  return options.length > 0 && (
+    /^interaction_/i.test(String(params.toolCall?.toolCallId ?? "")) ||
+    options.some((option) => /^interaction_/i.test(option.optionId))
+  );
+}
+
+/**
+ * Permission outcomes are opaque ACP option IDs. Never synthesize an ID, accept an
+ * unlisted ID, or turn a one-shot callback into an ACP persistent allow/deny.
+ */
+export function validateAcpPermissionOutcome(value: unknown, outcome: unknown): AcpPermissionOutcome {
+  if (!outcome || typeof outcome !== "object" || Array.isArray(outcome)) return CANCELLED_PERMISSION_OUTCOME;
+  const candidate = outcome as Record<string, unknown>;
+  if (candidate.outcome === "cancelled") return CANCELLED_PERMISSION_OUTCOME;
+  if (candidate.outcome !== "selected" || typeof candidate.optionId !== "string") return CANCELLED_PERMISSION_OUTCOME;
+  const option = readAcpPermissionOptions(value).find((item) => item.optionId === candidate.optionId);
+  if (!option || option.kind === "allow_always" || option.kind === "reject_always") return CANCELLED_PERMISSION_OUTCOME;
+  if (isAcpInteractionPermissionRequest(value)) return { outcome: "selected", optionId: option.optionId };
+  return option.kind === "allow_once" || option.kind === "reject_once"
+    ? { outcome: "selected", optionId: option.optionId }
+    : CANCELLED_PERMISSION_OUTCOME;
+}
 export interface AcpElicitationRequestParams {
   readonly sessionId?: string; readonly toolCallId?: string; readonly mode?: string; readonly message?: string;
   readonly requestedSchema?: Record<string, unknown>; readonly url?: string;
@@ -310,10 +361,17 @@ export class AcpProcess {
         );
       if (msg.method === "session/request_permission") {
         if (this.options.onPermissionRequest) {
-          replyAsync(this.options.onPermissionRequest(msg.params as AcpPermissionRequestParams), (outcome) => ({ outcome }), { outcome: { outcome: "cancelled" } });
+          replyAsync(
+            this.options.onPermissionRequest(msg.params as AcpPermissionRequestParams),
+            (outcome) => ({ outcome: validateAcpPermissionOutcome(msg.params, outcome) }),
+            { outcome: CANCELLED_PERMISSION_OUTCOME },
+          );
         } else {
-          const rej = (Array.isArray(msg.params?.options) ? msg.params.options : []).find((o: any) => typeof o?.kind === "string" && o.kind.toLowerCase().includes("reject"));
-          this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: typeof rej?.optionId === "string" ? { outcome: "selected", optionId: rej.optionId } : { outcome: "cancelled" } } });
+          const rejectOnce = readAcpPermissionOptions(msg.params).find((option) => option.kind === "reject_once");
+          const outcome = rejectOnce
+            ? { outcome: "selected" as const, optionId: rejectOnce.optionId }
+            : CANCELLED_PERMISSION_OUTCOME;
+          this.write({ jsonrpc: "2.0", id: msg.id, result: { outcome: validateAcpPermissionOutcome(msg.params, outcome) } });
         }
       } else if (msg.method === "elicitation/create") {
         if (this.options.onElicitationRequest) replyAsync(this.options.onElicitationRequest(msg.params as AcpElicitationRequestParams), (r) => r, { action: "cancel" });
@@ -323,6 +381,7 @@ export class AcpProcess {
       }
       return;
     }
+    // session/update is a notification, not a permission decision or dispatch gate.
     if (msg.method === "session/update" && msg.params?.update && typeof msg.params.update === "object") {
       this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate);
     }

@@ -218,10 +218,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "icacls failed: $icaclsRes" }
 
   if ($Login) {
-    $appDataDir = Join-Path $Root "app-data"
-    $geminiDir = Join-Path $Root "gemini"
-    $env:HOME = Join-Path $Root "home"
-    $env:USERPROFILE = Join-Path $Root "home"
+    $env:HOME = $Root
+    $env:USERPROFILE = $Root
     $env:APPDATA = Join-Path $Root "appdata"
     $env:LOCALAPPDATA = Join-Path $Root "localappdata"
     $env:TEMP = Join-Path $Root "temp"
@@ -230,7 +228,8 @@ try {
     $env:XDG_DATA_HOME = Join-Path $Root "data"
     $env:XDG_CACHE_HOME = Join-Path $Root "cache"
     $env:XDG_STATE_HOME = Join-Path $Root "state"
-    $cmdLine = "`"$isolatedAgy`" acp --login --app-data-dir `"$appDataDir`" --gemini-dir `"$geminiDir`" --disable-telemetry --sandbox"
+    # Use relative --app-data-dir and --gemini-dir so login and language_server share gemini\app-data.
+    $cmdLine = "`"$isolatedAgy`" acp --login --app-data-dir app-data --gemini-dir gemini --disable-telemetry --sandbox"
     Write-Host "Starting interactive OAuth login inside AppContainer ($ProfileName / $sidStr)..."
     $res = [RealAcpAc]::Run($sidPtr, $isolatedAgy, $cmdLine, (Join-Path $Root "workspace"), $true, $true)
     exit $res.ExitCode

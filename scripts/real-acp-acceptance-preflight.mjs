@@ -114,8 +114,22 @@ export function computeQuotaDelta(before, after) {
   };
 }
 
-/** Fail-closed gate determining whether live real-ACP prompt execution is permitted. */
-export function evaluateLivePromptGate({ pathIsolation, allowLivePrompt = false, boundaryEvidencePath }) {
+const MAX_BOUNDARY_EVIDENCE_AGE_MS = 30 * 60 * 1000;
+
+/**
+ * Fail-closed gate determining whether live real-ACP prompt execution is permitted.
+ * Rejects self-declared boolean-only evidence: requires fresh empirical Windows
+ * AppContainer canary measurements bound to the exact executable, config digest,
+ * and OS version.
+ */
+export function evaluateLivePromptGate({
+  pathIsolation,
+  allowLivePrompt = false,
+  boundaryEvidencePath,
+  expectedExecutableSha256,
+  expectedConfigSha256,
+  nowMs = Date.now(),
+}) {
   const blockers = [];
   if (!pathIsolation?.isolated) {
     blockers.push("PATH_ISOLATION_NOT_PROVEN");
@@ -134,18 +148,34 @@ export function evaluateLivePromptGate({ pathIsolation, allowLivePrompt = false,
       const raw = fs.readFileSync(boundaryEvidencePath, "utf8");
       const parsed = JSON.parse(raw);
       boundaryDigest = sha256Text(raw);
-      const checks = parsed?.checks ?? {};
-      if (
-        parsed?.verified === true &&
-        checks.callbackFreeNativeOpsIsolated === true &&
-        checks.productionFilesUnreachable === true &&
-        checks.credentialsNotExposed === true &&
-        checks.explicitDenialNotBypassable === true
-      ) {
-        boundaryProven = true;
-      } else {
-        blockers.push("BOUNDARY_EVIDENCE_INCOMPLETE");
-      }
+      const isAppContainer =
+        typeof parsed?.appContainerSid === "string" &&
+        /^S-1-15-2-\d+(?:-\d+)+$/.test(parsed.appContainerSid);
+      const ts = typeof parsed?.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+      const isFresh =
+        Number.isFinite(ts) &&
+        ts <= nowMs + 60_000 &&
+        nowMs - ts <= MAX_BOUNDARY_EVIDENCE_AGE_MS;
+      const canaryChecksOk =
+        parsed?.boundaryProven === true &&
+        parsed?.writeInsideOk === true &&
+        parsed?.outsideCanaryDenied === true &&
+        parsed?.grandchildCanaryDenied === true &&
+        parsed?.prodConfigDenied === true;
+      const exeBindingOk =
+        !expectedExecutableSha256 ||
+        String(parsed?.executableSha256 ?? "").toLowerCase() === String(expectedExecutableSha256).toLowerCase();
+      const cfgBindingOk =
+        !expectedConfigSha256 ||
+        String(parsed?.configSha256 ?? "").toLowerCase() === String(expectedConfigSha256).toLowerCase();
+
+      if (!isAppContainer) blockers.push("BOUNDARY_APPCONTAINER_SID_MISSING");
+      if (!isFresh) blockers.push("BOUNDARY_EVIDENCE_STALE_OR_FUTURE");
+      if (!canaryChecksOk) blockers.push("BOUNDARY_CANARY_CHECKS_INCOMPLETE");
+      if (!exeBindingOk) blockers.push("BOUNDARY_EXECUTABLE_HASH_MISMATCH");
+      if (!cfgBindingOk) blockers.push("BOUNDARY_CONFIG_HASH_MISMATCH");
+
+      boundaryProven = isAppContainer && isFresh && canaryChecksOk && exeBindingOk && cfgBindingOk;
     } catch {
       blockers.push("BOUNDARY_EVIDENCE_INVALID_JSON");
     }
@@ -183,33 +213,72 @@ function runSelfTest() {
     if (gateNoFlag.permitted) throw new Error("Gate must fail-closed without --allow-live-prompt and boundary evidence.");
 
     const incompleteEvidence = path.join(tmp, "incomplete.json");
-    fs.writeFileSync(incompleteEvidence, JSON.stringify({ verified: true, checks: { callbackFreeNativeOpsIsolated: false } }));
+    fs.writeFileSync(incompleteEvidence, JSON.stringify({ verified: true, checks: { callbackFreeNativeOpsIsolated: true } }));
     const gateIncomplete = evaluateLivePromptGate({
       pathIsolation: isolation,
       allowLivePrompt: true,
       boundaryEvidencePath: incompleteEvidence,
     });
-    if (gateIncomplete.permitted) throw new Error("Gate must fail-closed on incomplete boundary evidence.");
+    if (gateIncomplete.permitted) throw new Error("Gate must reject self-declared boolean-only evidence.");
+
+    const exeHash = "a".repeat(64);
+    const cfgHash = "b".repeat(64);
+    const staleEvidence = path.join(tmp, "stale.json");
+    fs.writeFileSync(
+      staleEvidence,
+      JSON.stringify({
+        timestamp: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+        appContainerSid: "S-1-15-2-1-2-3-4-5-6-7",
+        boundaryProven: true,
+        writeInsideOk: true,
+        outsideCanaryDenied: true,
+        grandchildCanaryDenied: true,
+        prodConfigDenied: true,
+        executableSha256: exeHash,
+        configSha256: cfgHash,
+      }),
+    );
+    const gateStale = evaluateLivePromptGate({
+      pathIsolation: isolation,
+      allowLivePrompt: true,
+      boundaryEvidencePath: staleEvidence,
+      expectedExecutableSha256: exeHash,
+      expectedConfigSha256: cfgHash,
+    });
+    if (gateStale.permitted) throw new Error("Gate must reject stale isolation evidence.");
 
     const completeEvidence = path.join(tmp, "complete.json");
     fs.writeFileSync(
       completeEvidence,
       JSON.stringify({
-        verified: true,
-        checks: {
-          callbackFreeNativeOpsIsolated: true,
-          productionFilesUnreachable: true,
-          credentialsNotExposed: true,
-          explicitDenialNotBypassable: true,
-        },
+        timestamp: new Date().toISOString(),
+        appContainerSid: "S-1-15-2-1-2-3-4-5-6-7",
+        boundaryProven: true,
+        writeInsideOk: true,
+        outsideCanaryDenied: true,
+        grandchildCanaryDenied: true,
+        prodConfigDenied: true,
+        executableSha256: exeHash,
+        configSha256: cfgHash,
       }),
     );
     const gateComplete = evaluateLivePromptGate({
       pathIsolation: isolation,
       allowLivePrompt: true,
       boundaryEvidencePath: completeEvidence,
+      expectedExecutableSha256: exeHash,
+      expectedConfigSha256: cfgHash,
     });
-    if (!gateComplete.permitted) throw new Error("Gate should permit when isolation and complete boundary evidence exist.");
+    if (!gateComplete.permitted) throw new Error(`Gate should permit bound fresh AppContainer evidence: ${JSON.stringify(gateComplete.blockers)}`);
+
+    const gateMismatch = evaluateLivePromptGate({
+      pathIsolation: isolation,
+      allowLivePrompt: true,
+      boundaryEvidencePath: completeEvidence,
+      expectedExecutableSha256: "c".repeat(64),
+      expectedConfigSha256: cfgHash,
+    });
+    if (gateMismatch.permitted) throw new Error("Gate must reject evidence with mismatched executable hash.");
 
     const delta = computeQuotaDelta({ remaining: 100, used: 10 }, { remaining: 97, used: 13 });
     if (delta.remainingDelta !== -3 || delta.usedDelta !== 3) {

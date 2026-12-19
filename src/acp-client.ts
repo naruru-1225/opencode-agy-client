@@ -137,12 +137,22 @@ export function buildModelCatalog(
   thoughtLevelsByModel?: ReadonlyMap<string, readonly string[]>,
   contextLimitsByModel?: ReadonlyMap<string, number>,
 ): readonly AcpDiscoveredModel[] {
-  const available: Array<{ modelId: string; name?: string }> = sessionResult?.models?.availableModels ?? [];
-  const configOpts: Array<any> = sessionResult?.configOptions ?? [];
+  const rawAvailable = sessionResult?.models?.availableModels;
+  const rawConfig = sessionResult?.configOptions;
+  if (rawAvailable !== undefined && !Array.isArray(rawAvailable)) throw new Error("Malformed ACP model catalog.");
+  if (rawConfig !== undefined && !Array.isArray(rawConfig)) throw new Error("Malformed ACP config options.");
+  const available: Array<{ modelId: string; name?: string }> = (rawAvailable ?? []).filter((m: any) =>
+    m && typeof m.modelId === "string" && m.modelId.trim() && (m.name === undefined || typeof m.name === "string"));
+  const configOpts: Array<any> = rawConfig ?? [];
   const modelOpt = configOpts.find((c) => c?.id === "model"), thoughtOpt = configOpts.find((c) => c?.id === "thought_level");
-  const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : ["low", "medium", "high", "xhigh", "max"];
+  const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options)
+    ? thoughtOpt.options.flatMap((o: any) => typeof o?.value === "string" && o.value.trim() ? [o.value] : [])
+    : ["low", "medium", "high", "xhigh", "max"];
   const knownLevels = new Set(thoughtOrder);
-  const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options) ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) })) : [];
+  const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
+    ? modelOpt.options.flatMap((o: any) => typeof o?.value === "string" && o.value.trim()
+      ? [{ value: o.value, name: typeof o.name === "string" ? o.name : o.value }] : [])
+    : [];
 
   const limitFor = (id: string, defId: string): number | undefined => {
     for (const k of [id, defId]) {
@@ -199,12 +209,19 @@ export function resolveAcpModelTarget(models: readonly AcpDiscoveredModel[], bas
   if (!found) return { baseModelId, acpModelId: normalized ? `${baseModelId}-${normalized}` : baseModelId, thoughtLevel: normalized };
   const matched = normalized ? found.variants.find((v) => v.id === normalized) : undefined;
   if (matched) return { baseModelId: found.id, acpModelId: matched.acpModelId, thoughtLevel: matched.thoughtLevel };
+  if (normalized) throw new Error(`Antigravity model "${baseModelId}" does not advertise effort "${normalized}".`);
   return { baseModelId: found.id, acpModelId: found.defaultAcpModelId, thoughtLevel: found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel };
 }
 
 interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?: any) => void; readonly timer?: ReturnType<typeof setTimeout>; readonly signal?: AbortSignal; readonly onAbort?: () => void; }
 
 const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
+const REQUIRED_REVIEW_MODE_ID = "default";
+export function isReviewModeConfirmed(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const result = value as { currentModeId?: unknown; modes?: { currentModeId?: unknown } };
+  return (result.modes?.currentModeId ?? result.currentModeId) === REQUIRED_REVIEW_MODE_ID;
+}
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024;
 const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 
@@ -242,6 +259,8 @@ export class AcpProcess {
   private stderrSecrets: readonly string[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
+  private readonly reviewModeSessions = new Set<string>();
+  private readonly reviewModeEpoch = new Map<string, number>();
 
   constructor(private options: AcpProcessOptions) {
     const baseEnv = options.env ?? process.env;
@@ -383,6 +402,12 @@ export class AcpProcess {
     }
     // session/update is a notification, not a permission decision or dispatch gate.
     if (msg.method === "session/update" && msg.params?.update && typeof msg.params.update === "object") {
+      const update = msg.params.update;
+      if (update.sessionUpdate === "current_mode_update" && update.currentModeId !== REQUIRED_REVIEW_MODE_ID) {
+        const sessionId = String(msg.params.sessionId ?? "");
+        this.reviewModeSessions.delete(sessionId);
+        this.reviewModeEpoch.set(sessionId, (this.reviewModeEpoch.get(sessionId) ?? 0) + 1);
+      }
       this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate);
     }
   }
@@ -430,13 +455,72 @@ export class AcpProcess {
     return res;
   }
 
-  newSession = (cwd: string) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [] }, 30_000);
-  resumeSession = (sessionId: string, cwd: string) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
-  forkSession = (sessionId: string, cwd: string) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000);
+  private async requireReviewMode<T extends { readonly sessionId?: string; readonly modes?: any }>(result: T, sessionIdHint?: string): Promise<T> {
+    const sessionId = typeof result?.sessionId === "string" && result.sessionId.trim()
+      ? result.sessionId.trim()
+      : typeof sessionIdHint === "string" && sessionIdHint.trim()
+        ? sessionIdHint.trim()
+        : "";
+    if (!sessionId) throw new Error("Antigravity ACP did not return a session ID; native review mode cannot be verified.");
+    this.reviewModeSessions.delete(sessionId);
+    const modeEpoch = this.reviewModeEpoch.get(sessionId) ?? 0;
+
+    const modes = result?.modes;
+    if (modes !== undefined && (!modes || typeof modes !== "object" || Array.isArray(modes))) {
+      throw new Error("Antigravity ACP returned malformed session mode state.");
+    }
+    if (modes?.availableModes !== undefined && !Array.isArray(modes.availableModes)) {
+      throw new Error("Antigravity ACP returned a malformed available-modes list.");
+    }
+    if (modes?.currentModeId !== undefined && typeof modes.currentModeId !== "string") {
+      throw new Error("Antigravity ACP returned a malformed current mode ID.");
+    }
+    const availableModes = Array.isArray(modes?.availableModes) ? modes.availableModes : undefined;
+    if (availableModes?.some((mode: any) =>
+      !mode || typeof mode !== "object" || Array.isArray(mode) || typeof mode.id !== "string" || typeof mode.name !== "string",
+    )) {
+      throw new Error("Antigravity ACP returned a malformed available mode.");
+    }
+    const advertisesDefault = availableModes?.some((mode: any) => mode && typeof mode === "object" && mode.id === REQUIRED_REVIEW_MODE_ID) ?? false;
+    const currentModeId = typeof modes?.currentModeId === "string" ? modes.currentModeId : undefined;
+    if (availableModes && !advertisesDefault) {
+      throw new Error("Antigravity ACP does not advertise the required Default (Request Review) execution mode.");
+    }
+    if (currentModeId !== REQUIRED_REVIEW_MODE_ID) {
+      const confirmation = await this.setReviewMode(sessionId);
+      if (!isReviewModeConfirmed(confirmation)) {
+        throw new Error("Antigravity ACP accepted the review mode request without confirming the effective mode.");
+      }
+    }
+    if ((this.reviewModeEpoch.get(sessionId) ?? 0) !== modeEpoch) {
+      throw new Error("Antigravity ACP mode changed while review mode was being established.");
+    }
+
+    this.reviewModeSessions.add(sessionId);
+    return {
+      ...result,
+      modes: {
+        ...(modes && typeof modes === "object" ? modes : {}),
+        currentModeId: REQUIRED_REVIEW_MODE_ID,
+        ...(availableModes ? { availableModes } : {}),
+      },
+    };
+  }
+
+  newSession = async (cwd: string) =>
+    this.requireReviewMode(await this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [] }, 30_000));
+  resumeSession = async (sessionId: string, cwd: string) =>
+    this.requireReviewMode(await this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000), sessionId);
+  forkSession = async (sessionId: string, cwd: string) =>
+    this.requireReviewMode(await this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [] }, 20_000), sessionId);
   setModel = (sessionId: string, modelId: string) => this.request("session/set_model", { sessionId, modelId }, 10_000);
+  private setReviewMode = (sessionId: string) =>
+    this.request("session/set_mode", { sessionId, modeId: REQUIRED_REVIEW_MODE_ID }, 10_000);
   setConfigOption = (sessionId: string, configId: string, value: string) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000);
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>
-    this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal);
+    this.reviewModeSessions.has(sessionId)
+      ? this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
+      : Promise.reject(new Error("Antigravity ACP review mode is not verified for this session."));
   notifyCancel = (sessionId: string): void => this.notify("session/cancel", { sessionId });
   closeSession = (sessionId: string) => this.request("session/close", { sessionId }, 5_000).catch(() => undefined);
 

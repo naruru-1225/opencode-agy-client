@@ -2796,7 +2796,11 @@ export class AgySessionBridge {
         const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim(), rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
         const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined, agentForTurn = turnContext.agent || reqAgent || storedCtx.agent || s.agent;
         if (turnContext.agent || reqAgent) { s.agent = agentForTurn; s.agentExplicit = true; }
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
+        let target: ReturnType<typeof resolveAcpModelTarget>;
+        try { target = resolveAcpModelTarget(bridge.catalog, modelID, variant); }
+        catch (error) {
+          return { stream: bridge.immediateErrorStream(error instanceof Error ? error : new Error(String(error)), "error", prevCtx) };
+        }
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
           return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot run on Antigravity Orchestrator models (${modelID}) because OpenCode subagents are disabled on those models. Switch to a standard Antigravity model such as gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, prevCtx) };
         }

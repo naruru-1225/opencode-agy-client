@@ -6,6 +6,10 @@ const ECHO_TEXT = "hi 🚀 café";
 // Offline NDJSON child: one process.execPath -e invocation, no files, no network.
 const FAKE_CHILD_SCRIPT = `
 const held = [];
+let currentModeId = "default";
+let modeSetCount = 0;
+let failModeSet = false;
+let omitModeConfirmation = false;
 const rawWrite = (chunk) => process.stdout.write(chunk);
 const outputQueue = [];
 let pumpingOutput = false;
@@ -70,6 +74,66 @@ function handle(message) {
   }
   if (message.method === "test/echo") {
     reply({ jsonrpc: "2.0", id: message.id, result: { echo: params.text } }, params.splitUtf8);
+    return;
+  }
+  if (message.method === "session/new") {
+    const unsupported = params.cwd === "unsupported";
+    const malformed = params.cwd === "malformed-mode-list";
+    failModeSet = params.cwd === "mode-set-fails";
+    omitModeConfirmation = params.cwd === "mode-unconfirmed";
+    currentModeId = params.cwd === "already-default" ? "default" : "auto";
+    reply({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        sessionId: "mode-session",
+        modes: {
+          currentModeId,
+          availableModes: malformed
+            ? "default"
+            : unsupported
+            ? [{ id: "auto", name: "Auto" }]
+            : [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }],
+        },
+      },
+    });
+    return;
+  }
+  if (message.method === "session/resume" || message.method === "session/fork") {
+    currentModeId = "auto";
+    reply({
+      jsonrpc: "2.0",
+      id: message.id,
+      result: {
+        sessionId: message.method === "session/resume" ? params.sessionId : "forked-session",
+        modes: {
+          currentModeId,
+          availableModes: [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }],
+        },
+      },
+    });
+    return;
+  }
+  if (message.method === "session/set_mode") {
+    modeSetCount += 1;
+    if (failModeSet) {
+      reply({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "synthetic mode rejection" } });
+      return;
+    }
+    currentModeId = params.modeId;
+    reply({ jsonrpc: "2.0", id: message.id, result: omitModeConfirmation ? {} : { currentModeId } });
+    return;
+  }
+  if (message.method === "test/modeState") {
+    reply({ jsonrpc: "2.0", id: message.id, result: { currentModeId, modeSetCount } });
+    return;
+  }
+  if (message.method === "test/resetModeState") {
+    currentModeId = "default";
+    modeSetCount = 0;
+    failModeSet = false;
+    omitModeConfirmation = false;
+    reply({ jsonrpc: "2.0", id: message.id, result: { reset: true } });
     return;
   }
   if (message.method === "test/hold") {
@@ -175,6 +239,13 @@ type NoiseKind = "null" | "number" | "array" | "badPermOptions";
 
 type Action =
   | { readonly op: "echo"; readonly splitUtf8: boolean }
+  | { readonly op: "reviewMode" }
+  | { readonly op: "reviewModeAlready" }
+  | { readonly op: "reviewModeLifecycle" }
+  | { readonly op: "reviewModeUnsupported" }
+  | { readonly op: "reviewModeMalformed" }
+  | { readonly op: "reviewModeSetFailure" }
+  | { readonly op: "reviewModeUnconfirmed" }
   | { readonly op: "holdAndAbort" }
   | { readonly op: "holdAndTimeout" }
   | { readonly op: "hold" }
@@ -282,6 +353,129 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
         "echo-roundtrip",
         `echo mismatch (splitUtf8=${action.splitUtf8}): ${JSON.stringify(result?.echo)}`,
       );
+      return;
+    }
+
+    if (action.op === "reviewMode" || action.op === "reviewModeAlready") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+        await app.proc.request("test/resetModeState", {}, 3000);
+        const result = await app.proc.newSession(action.op === "reviewModeAlready" ? "already-default" : "workspace");
+        const state = await app.proc.request("test/modeState", {}, 3000);
+        assert(result?.modes?.currentModeId === "default", "native-review-mode-result", "session did not return the enforced Default mode");
+        assert(state?.currentModeId === "default", "native-review-mode-applied", `fake ACP mode was not set to Default: ${JSON.stringify(state)}`);
+        assert(state?.modeSetCount === (action.op === "reviewMode" ? 1 : 0), "native-review-mode-minimal-set", `unexpected set_mode call count: ${JSON.stringify(state)}`);
+      } catch (error) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        assert(false, "native-review-mode-supported", error instanceof Error ? error.message : String(error));
+      }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeLifecycle") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+        await app.proc.request("test/resetModeState", {}, 3000);
+        await app.proc.newSession("workspace");
+        await app.proc.resumeSession("existing-session", "workspace");
+        await app.proc.forkSession("existing-session", "workspace");
+        const state = await app.proc.request("test/modeState", {}, 3000);
+        assert(state?.currentModeId === "default", "native-review-mode-lifecycle", `session lifecycle did not retain Default mode: ${JSON.stringify(state)}`);
+        assert(state?.modeSetCount === 3, "native-review-mode-lifecycle-set", `new/resume/fork did not each enforce Default: ${JSON.stringify(state)}`);
+      } catch (error) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        assert(false, "native-review-mode-lifecycle-supported", error instanceof Error ? error.message : String(error));
+      }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeUnsupported") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+      await app.proc.request("test/resetModeState", {}, 3000);
+      let rejected = false;
+      try {
+        await app.proc.newSession("unsupported");
+      } catch {
+        rejected = true;
+      }
+      const state = await app.proc.request("test/modeState", {}, 3000);
+      assert(rejected, "native-review-mode-unsupported-rejected", "session continued without the required Default review mode");
+      assert(state?.modeSetCount === 0, "native-review-mode-unsupported-no-fallback", `unsupported mode attempted an unadvertised fallback: ${JSON.stringify(state)}`);
+      } catch (error) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        throw error;
+      }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeMalformed") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+      await app.proc.request("test/resetModeState", {}, 3000);
+      let rejected = false;
+      try {
+        await app.proc.newSession("malformed-mode-list");
+      } catch {
+        rejected = true;
+      }
+      const state = await app.proc.request("test/modeState", {}, 3000);
+      assert(rejected, "native-review-mode-malformed-rejected", "session continued with a malformed available-modes list");
+      assert(state?.modeSetCount === 0, "native-review-mode-malformed-no-fallback", `malformed mode data triggered a fallback set_mode: ${JSON.stringify(state)}`);
+      } catch (error) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        throw error;
+      }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeUnconfirmed") {
+      await withScenarioLock(app, async () => {
+        if (app.disposed || app.proc.isClosed) return;
+        try {
+          await app.proc.request("test/resetModeState", {}, 3000);
+          let rejected = false;
+          try { await app.proc.newSession("mode-unconfirmed"); } catch { rejected = true; }
+          assert(rejected, "native-review-mode-unconfirmed", "empty set_mode result was accepted as effective mode");
+          let promptRejected = false;
+          try { await app.proc.prompt("mode-session", []); } catch { promptRejected = true; }
+          assert(promptRejected, "native-review-mode-unconfirmed-prompt", "prompt was sent without confirmed review mode");
+        } catch (error) {
+          if (app.disposed || app.crashed || app.proc.isClosed) return;
+          throw error;
+        }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeSetFailure") {
+      await withScenarioLock(app, async () => {
+      if (app.disposed || app.proc.isClosed) return;
+      try {
+      await app.proc.request("test/resetModeState", {}, 3000);
+      let rejected = false;
+      try {
+        await app.proc.newSession("mode-set-fails");
+      } catch {
+        rejected = true;
+      }
+      const state = await app.proc.request("test/modeState", {}, 3000);
+      assert(rejected, "native-review-mode-set-failure-rejected", "session continued after session/set_mode returned an error");
+      assert(state?.currentModeId === "auto", "native-review-mode-set-failure-no-mode-change", `failed set_mode changed the active mode: ${JSON.stringify(state)}`);
+      assert(state?.modeSetCount === 1, "native-review-mode-set-failure-observed", `expected one rejected mode request: ${JSON.stringify(state)}`);
+      } catch (error) {
+        if (app.disposed || app.crashed || app.proc.isClosed) return;
+        throw error;
+      }
+      });
       return;
     }
 
@@ -567,6 +761,13 @@ export default test<Action>({
     const snap = w.snapshots.acp;
     if (snap.disposed || snap.crashed) return [];
     return [
+      choice({ op: "reviewMode" }, 2),
+      choice({ op: "reviewModeAlready" }, 1),
+      choice({ op: "reviewModeLifecycle" }, 2),
+      choice({ op: "reviewModeUnsupported" }, 1),
+      choice({ op: "reviewModeMalformed" }, 1),
+      choice({ op: "reviewModeSetFailure" }, 1),
+      choice({ op: "reviewModeUnconfirmed" }, 1),
       choice({ op: "echo", splitUtf8: false }, 3),
       choice({ op: "echo", splitUtf8: true }, 4),
       choice({ op: "holdAndAbort" }, 2),

@@ -60,6 +60,14 @@ describe("Guardian product binding boundary", () => {
     expect(mock.calls[0]?.toolCall).toEqual(makeSnapshot().toolCall);
   });
 
+  test("keeps an unavailable Guardian binding at HOLD without granting permission", async () => {
+    const outcome = await reviewGuardianOperation(makeSnapshot(), undefined);
+
+    expect(outcome.status).toBe("HOLD");
+    expect(outcome.reasonCode).toBe("binding_unavailable");
+    expect(outcome.authorizesExecution).toBe(false);
+  });
+
   test("keeps a Guardian deny at HOLD", async () => {
     const mock = createMockGuardianAdapter({
       response: (request) => makeResult(request, { decision: "deny" }),

@@ -1,5 +1,13 @@
 # Windows OpenCode / Guardian integration preparation
 
+> **2026-12-19 ruling:** The historical Guardian-mandatory statements below do
+> not describe the current Antigravity acceptance policy. Antigravity's own
+> effective formal review **or** CORE Guardian may provide the review route;
+> neither route can override an explicit deny, identity, human approval, expiry,
+> cancellation, Safety, Policy, or final operation binding. Guardian distribution
+> is not a universal prerequisite for an independently verified Antigravity
+> operation. The historical entries below are retained as dated evidence.
+
 - Prepared: 2026-12-18
 - Status: preparation and evidence record only; not an install, release, or production approval.
 - Scope: Windows-side install/update/rollback/recovery boundaries for the isolated `opencode-agy-client` fork and its possible future Guardian binding.

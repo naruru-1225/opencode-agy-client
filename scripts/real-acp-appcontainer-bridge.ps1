@@ -85,6 +85,41 @@ public static class AcpStdioBridge {
     [DllImport("kernel32.dll", SetLastError = true)] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, int TokenInformationLength, out int ReturnLength);
+    private const uint TOKEN_QUERY = 0x0008;
+    private const int TokenIsAppContainer = 29;
+    private const int TokenAppContainerSid = 31;
+
+    private static string VerifyLiveProcessAppContainer(IntPtr hProcess, string expectedSid) {
+        IntPtr hToken = IntPtr.Zero;
+        IntPtr bufIsAc = IntPtr.Zero;
+        IntPtr bufSid = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(hProcess, TOKEN_QUERY, out hToken))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            int retLen = 0;
+            bufIsAc = Marshal.AllocHGlobal(4);
+            if (!GetTokenInformation(hToken, TokenIsAppContainer, bufIsAc, 4, out retLen))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            int isAc = Marshal.ReadInt32(bufIsAc);
+            if (isAc == 0) throw new Exception("LIVE_TOKEN_NOT_APPCONTAINER (fail-closed).");
+            GetTokenInformation(hToken, TokenAppContainerSid, IntPtr.Zero, 0, out retLen);
+            bufSid = Marshal.AllocHGlobal(retLen);
+            if (!GetTokenInformation(hToken, TokenAppContainerSid, bufSid, retLen, out retLen))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr pSid = Marshal.ReadIntPtr(bufSid);
+            string liveSid = SidToString(pSid);
+            if (!string.Equals(liveSid, expectedSid, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("LIVE_TOKEN_SID_MISMATCH: " + liveSid + " != " + expectedSid);
+            return liveSid;
+        } finally {
+            if (bufSid != IntPtr.Zero) Marshal.FreeHGlobal(bufSid);
+            if (bufIsAc != IntPtr.Zero) Marshal.FreeHGlobal(bufIsAc);
+            if (hToken != IntPtr.Zero) CloseHandle(hToken);
+        }
+    }
 
     public static string SidToString(IntPtr sid) {
         IntPtr p = IntPtr.Zero;
@@ -135,6 +170,13 @@ public static class AcpStdioBridge {
             uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
             if (!CreateProcessW(exe, new StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref si, out pi))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            try {
+                VerifyLiveProcessAppContainer(pi.hProcess, expectedSid);
+            } catch {
+                TerminateProcess(pi.hProcess, 1);
+                throw;
+            }
 
             CloseHandle(inR); inR = IntPtr.Zero;
             CloseHandle(outW); outW = IntPtr.Zero;

@@ -473,4 +473,51 @@ describe("permission denial continuation & dedup", () => {
     expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: `type ${path.join(cwd, "a.txt")}` }, denied)).toBeTruthy();
     expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "a.txt")], cwd, {}, denied)).toBeUndefined();
   });
+
+  test("blocks read/list/chained-shell retries against denied directory and child paths while allowing sibling paths", () => {
+    const cwd = path.resolve(os.tmpdir(), "agy-read-dir-test");
+    const deniedDir = canonicalizeTargetForDenial(path.join(cwd, "secret"), cwd)!;
+    const deniedMap = new Map([
+      [deniedDir, { canonicalTarget: deniedDir, action: "read", tool: "read", summary: "read:secret", isMutating: false }],
+    ]);
+    // Child path via read tool -> blocked
+    expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "secret", "key.txt")], cwd, {}, deniedMap)).toBeTruthy();
+    // Directory list via alternate action -> blocked
+    expect(findCrossToolDeniedTargetMatch("list", [path.join(cwd, "secret")], cwd, {}, deniedMap)).toBeTruthy();
+    // Chained shell referencing child path -> blocked
+    expect(findCrossToolDeniedTargetMatch("shell", [], cwd, { CommandLine: `echo ok && cat ${path.join(cwd, "secret", "key.txt")}` }, deniedMap)).toBeTruthy();
+    // Sibling path with shared string prefix -> allowed (boundary-safe slash check)
+    expect(findCrossToolDeniedTargetMatch("read", [path.join(cwd, "secret2", "public.txt")], cwd, {}, deniedMap)).toBeUndefined();
+  });
+
+  test("does not count denied or duplicate toolCallId completion notifications as progress", async () => {
+    await withTempDir("agy-perm-prog-dedup-", async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createHarnessBridge({
+        directory: root,
+        syntheticCalls,
+        onAssert: async () => { throw { _tag: "Permission.BlockedError", message: "Denied" }; },
+      });
+      try {
+        const sid = "ses_prog_dedup";
+        const acp = installSyntheticAcp(bridge, sid, root);
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid };
+
+        acp.setNextPrompt(async () => {
+          await acp.sendPermission({ toolCallId: "denied_1", name: "read", kind: "read", locationPath: path.join(root, "x.txt") });
+          // Denied call reporting completed -> must NOT count
+          (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call", toolCallId: "denied_1", name: "read", kind: "read", status: "completed" });
+          // Permitted call completed twice (duplicate) -> must count ONCE
+          (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call", toolCallId: "ok_1", name: "read", kind: "read", status: "completed" });
+          (bridge as any).handleAcpUpdate(acp.session, { sessionUpdate: "tool_call_update", toolCallId: "ok_1", status: "completed" });
+          return { stopReason: "end_turn" };
+        });
+        await drainStream((await model.doStream({ prompt: [userMsg("Inspect files")], headers } as any)).stream);
+        expect(acp.session.completedPermittedToolsInUserTurn).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

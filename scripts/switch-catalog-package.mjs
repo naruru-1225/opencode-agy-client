@@ -10,25 +10,40 @@
 //   0 = switched safely (backup written)
 //   2 = ROLLBACK_BLOCKED or ROLLBACK_ABORTED_TOCTOU (config left untouched / restored)
 //   1 = validation/IO error (config left untouched)
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { inspectRollbackSafety } from "./check-catalog-rollback.mjs";
 
+const sha256Text = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
 function parseArgs(argv) {
-  const out = {};
+  const out = { requireStopped: false };
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i];
-    if ((key === "--config" || key === "--db" || key === "--target" || key === "--backup") && argv[i + 1]) {
+    if (key === "--require-stopped") {
+      out.requireStopped = true;
+    } else if ((key === "--config" || key === "--db" || key === "--target" || key === "--backup") && argv[i + 1]) {
       out[key.slice(2)] = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete argument: ${key}`);
     }
   }
   if (!out.config || !out.db || !out.target) {
-    throw new Error("Required: --config <opencode.json> --db <opencode.db> --target <package-dir>");
+    throw new Error("Required: --config <opencode.json> --db <opencode.db> --target <package-dir> [--backup <file>] [--require-stopped]");
   }
   return out;
+}
+
+function isOpenCodeBackendRunning() {
+  if (process.platform === "win32") {
+    const res = spawnSync("tasklist", ["/FI", "IMAGENAME eq opencode-cli.exe", "/NH"], { encoding: "utf8", windowsHide: true });
+    return res.status === 0 && /opencode-cli\.exe/i.test(res.stdout ?? "");
+  }
+  const res = spawnSync("pgrep", ["-x", "opencode-cli"], { encoding: "utf8" });
+  return res.status === 0 && Boolean((res.stdout ?? "").trim());
 }
 
 function targetHasHeliumHold(targetDir) {
@@ -46,14 +61,25 @@ function targetHasHeliumHold(targetDir) {
   return { version: String(pkg.version ?? "unknown"), hasHold };
 }
 
-export function switchCatalogPackage({ config, db, target, backup }) {
+export function switchCatalogPackage({ config, db, target, backup, requireStopped = false }) {
   const configPath = path.resolve(config);
   const dbPath = path.resolve(db);
   const targetDir = path.resolve(target);
   if (!fs.existsSync(configPath)) throw new Error(`Config not found: ${configPath}`);
   if (!fs.existsSync(dbPath)) throw new Error(`DB not found: ${dbPath}`);
+  if (requireStopped && isOpenCodeBackendRunning()) {
+    return {
+      switched: false,
+      status: "BACKEND_RUNNING",
+      exitCode: 3,
+      configPath,
+      dbPath,
+      note: "Stop opencode-cli backend before switching to avoid SQLite WAL/config TOCTOU races.",
+    };
+  }
 
   const rawBefore = fs.readFileSync(configPath, "utf8");
+  const beforeSha256 = sha256Text(rawBefore);
   const parsed = JSON.parse(rawBefore);
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.plugins)) {
     throw new Error("Config missing plugins array.");
@@ -90,7 +116,18 @@ export function switchCatalogPackage({ config, db, target, backup }) {
   fs.writeFileSync(tmpPath, nextRaw, "utf8");
 
   try {
-    // Post-stage TOCTOU re-check immediately before atomic rename.
+    // Post-stage optimistic concurrency + TOCTOU re-check immediately before atomic rename.
+    if (sha256Text(fs.readFileSync(configPath, "utf8")) !== beforeSha256) {
+      fs.rmSync(tmpPath, { force: true });
+      return {
+        switched: false,
+        status: "CONFIG_MODIFIED_CONCURRENTLY",
+        exitCode: 3,
+        configPath,
+        dbPath,
+        backupPath,
+      };
+    }
     if (!hasHold) {
       const postCheck = inspectRollbackSafety(dbPath);
       if (!postCheck.safeToRollback) {

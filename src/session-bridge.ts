@@ -136,6 +136,8 @@ interface BridgeSession {
   completedPermittedToolsInUserTurn?: number;
   lastContinueCompletedToolsInUserTurn?: number;
   stalledPermissionContinuesInUserTurn?: number;
+  deniedToolCallIdsInUserTurn?: Set<string>;
+  countedCompletedToolCallIdsInUserTurn?: Set<string>;
 }
 
 type CooldownBucket = QuotaBucket | "global";
@@ -1585,6 +1587,7 @@ export class AgySessionBridge {
       const fingerprint = permissionDenialFingerprint(rawKind, rawTool, locs, params.toolCall?.rawInput);
       const summary = `${rawKind}:${scrubSecrets(locs[0] ?? rawTool).slice(0, 80)}`;
       (s.deniedPermissionFingerprintsInUserTurn ??= new Set()).add(fingerprint);
+      if (toolCallId) (s.deniedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
       const summaries = (s.deniedPermissionSummariesInUserTurn ??= []);
       if (!summaries.includes(summary) && summaries.length < 16) summaries.push(summary);
       const targetMap = (s.deniedPermissionTargetsInUserTurn ??= new Map());
@@ -1682,6 +1685,7 @@ export class AgySessionBridge {
     const denialFingerprint = permissionDenialFingerprint(mappedAction, effectiveName, assertionResources, effectiveInput);
     const crossToolHit = findCrossToolDeniedTargetMatch(mappedAction, assertionResources, s.cwd, effectiveInput, s.deniedPermissionTargetsInUserTurn);
     if (s.deniedPermissionFingerprintsInUserTurn?.has(denialFingerprint) || crossToolHit) {
+      if (toolCallId) (s.deniedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
       if (s.activeTurn) {
         s.activeTurn.lastPermissionDenial = {
           kind: "blocked",
@@ -1776,6 +1780,7 @@ export class AgySessionBridge {
           if (s.activeTurn) {
             const summary = `${mappedAction}:${scrubSecrets(resources[0] ?? displayName).slice(0, 80)}`;
             (s.deniedPermissionFingerprintsInUserTurn ??= new Set()).add(denialFingerprint);
+            if (toolCallId) (s.deniedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
             const summaries = (s.deniedPermissionSummariesInUserTurn ??= []);
             if (!summaries.includes(summary) && summaries.length < 16) summaries.push(summary);
             const targetMap = (s.deniedPermissionTargetsInUserTurn ??= new Map());
@@ -2078,7 +2083,8 @@ export class AgySessionBridge {
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0,
         deniedPermissionFingerprintsInUserTurn: undefined, continuedPermissionFingerprintsInUserTurn: undefined, deniedPermissionSummariesInUserTurn: undefined,
-        deniedPermissionTargetsInUserTurn: undefined, completedPermittedToolsInUserTurn: 0, lastContinueCompletedToolsInUserTurn: 0, stalledPermissionContinuesInUserTurn: 0, lastError: null,
+        deniedPermissionTargetsInUserTurn: undefined, completedPermittedToolsInUserTurn: 0, lastContinueCompletedToolsInUserTurn: 0, stalledPermissionContinuesInUserTurn: 0,
+        deniedToolCallIdsInUserTurn: undefined, countedCompletedToolCallIdsInUserTurn: undefined, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle ? { lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
@@ -2668,7 +2674,13 @@ export class AgySessionBridge {
     const rawPayload = hasDirect ? extractToolContentText(update) : toolState.chunks.length > 0 ? toolState.chunks.join("\n") : { status, title: toolState.title ?? update.title };
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload) : undefined;
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
-    if (!isErr) s.completedPermittedToolsInUserTurn = (s.completedPermittedToolsInUserTurn ?? 0) + 1;
+    if (!isErr && callId && !s.deniedToolCallIdsInUserTurn?.has(callId)) {
+      const counted = (s.countedCompletedToolCallIdsInUserTurn ??= new Set());
+      if (!counted.has(callId)) {
+        counted.add(callId);
+        s.completedPermittedToolsInUserTurn = (s.completedPermittedToolsInUserTurn ?? 0) + 1;
+      }
+    }
     let resultPayload: unknown = rawPayload ?? { status };
     if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
     else if (typeof resultPayload === "string") resultPayload = truncateToolOutput(scrubSecrets(resultPayload));
@@ -2880,6 +2892,8 @@ export class AgySessionBridge {
           s.completedPermittedToolsInUserTurn = 0;
           s.lastContinueCompletedToolsInUserTurn = 0;
           s.stalledPermissionContinuesInUserTurn = 0;
+          s.deniedToolCallIdsInUserTurn = undefined;
+          s.countedCompletedToolCallIdsInUserTurn = undefined;
         }
 
         const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim(), rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
@@ -2921,6 +2935,8 @@ export class AgySessionBridge {
           const carriedCompleted = permissionContinueTurn ? s.completedPermittedToolsInUserTurn : undefined;
           const carriedLastCompleted = permissionContinueTurn ? s.lastContinueCompletedToolsInUserTurn : undefined;
           const carriedStalled = permissionContinueTurn ? s.stalledPermissionContinuesInUserTurn : undefined;
+          const carriedDeniedIds = permissionContinueTurn ? s.deniedToolCallIdsInUserTurn : undefined;
+          const carriedCountedIds = permissionContinueTurn ? s.countedCompletedToolCallIdsInUserTurn : undefined;
           historyRebuilt = true; s.revertStaged = false;
           if (hadRev) s.pendingRevertCommitAck = true;
           await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev });
@@ -2933,6 +2949,8 @@ export class AgySessionBridge {
             s.completedPermittedToolsInUserTurn = carriedCompleted;
             s.lastContinueCompletedToolsInUserTurn = carriedLastCompleted;
             s.stalledPermissionContinuesInUserTurn = carriedStalled;
+            s.deniedToolCallIdsInUserTurn = carriedDeniedIds;
+            s.countedCompletedToolCallIdsInUserTurn = carriedCountedIds;
           }
           savedHistory = { checkpoints: [], interrupted: false }; historyDecision = { kind: "untracked" };
         }

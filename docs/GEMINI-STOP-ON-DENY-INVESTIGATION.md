@@ -30,11 +30,13 @@ Evidence in `src/acp-client.ts`, `src/session-bridge.ts`, and `src/session-permi
 ## Implemented Fix Summary
 - **Deterministic dedup & cross-tool target matching (`src/session-permissions.ts`):**
   - `permissionDenialFingerprint(action, tool, resources, input)` for exact op dedup.
-  - `canonicalizeTargetForDenial`, `extractCanonicalDenialTargets`, and `findCrossToolDeniedTargetMatch` normalize paths (including `./../` traversal, `/` vs `\`, Windows case) and URLs to block cross-tool / alternate-expression mutating retries (e.g., `write_file` or `shell` targeting a path whose `edit` was denied) while still allowing `read` on that path.
+  - `canonicalizeTargetForDenial`, `extractCanonicalDenialTargets`, and `findCrossToolDeniedTargetMatch` normalize paths (including `fs.realpathSync` when present on disk, `./../` traversal, `/` vs `\`, Windows case) and URLs.
+  - Blocks cross-tool / alternate-expression mutating retries (e.g., `write_file` or `shell` targeting a path/child whose `edit` was denied) while keeping `read` allowed when only mutating was denied.
+  - Blocks read/list/search and chained shell (`&&`, `||`, `;`, `|`) retries against a denied read path or its child paths, without blocking sibling paths sharing a string prefix (e.g., `secret2`).
   - Honest scope limit: does not claim to detect arbitrary obfuscated or dynamically constructed shell scripts.
 - **Progress-aware continuation control (`src/session-bridge.ts`):**
   - `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3` (stalled / no-progress cap) and `MAX_TOTAL_PERMISSION_CONTINUES_PER_TURN = 6` (absolute per-turn quota ceiling).
-  - Counts completed non-error permitted tool calls (`completedPermittedToolsInUserTurn`); making real progress resets the stalled counter while respecting the absolute ceiling of 6.
+  - Counts **unique, non-denied, non-error** completed tool calls via `deniedToolCallIdsInUserTurn` and `countedCompletedToolCallIdsInUserTurn` so denied or duplicate `toolCallId` notifications cannot falsely reset the stalled counter.
   - Tracks `deniedPermissionFingerprintsInUserTurn`, `continuedPermissionFingerprintsInUserTurn`, `deniedPermissionSummariesInUserTurn`, and `deniedPermissionTargetsInUserTurn` on `BridgeSession` (reset on new user turn / session reset; preserved across history rebuild on continuation turns).
   - Records `lastPermissionDenial` (`kind: "blocked"`) and canonical targets on native `delete`/`move` callback refusal.
   - Short-circuits exact repeated and cross-tool matching retries without re-asserting OpenCode/user permission.
@@ -43,9 +45,6 @@ Evidence in `src/acp-client.ts`, `src/session-bridge.ts`, and `src/session-permi
 - **Quota impact note:** each auto-continuation triggers an additional external model turn via `ctx.session.synthetic({ delivery: "queue", resume: true })` (max 3 stalled, max 6 total per user turn).
 
 ## Verification
-- `bun test test/permission-continuation.test.ts`: **9/9 pass** (46 assertions).
-- `bun test test/permission-continuation.test.ts test/review-mode-catalog.test.ts test/guardian-binding.test.ts test/prompt-guard.test.ts`: **71/71 pass** (14,091 assertions).
+- `bun test test/permission-continuation.test.ts`: **11/11 pass** (51 assertions).
 - `npm run typecheck`: **PASS** (0 errors).
-- Prior 2 failures in `guardrails.test.ts` classified (not skipped):
-  - `guardrails.test.ts:1523` (MCP handover `allowHandover: true` across bridges using `os.tmpdir()`): unrelated to permission continuation.
-  - `guardrails.test.ts:1599` (`fs.symlinkSync(..., "junction")`): Windows sandbox junction creation privilege restriction.
+- `git diff 4271cb7..HEAD --stat`: confirms handover/symlink code was not modified; prior 2 failures (`guardrails.test.ts:1523`, `guardrails.test.ts:1599`) are unrelated/environment-dependent (Windows sandbox junction privilege).

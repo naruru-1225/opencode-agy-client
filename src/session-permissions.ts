@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { scrubSecrets } from "./binary.js";
@@ -168,9 +169,37 @@ export interface RecordedPermissionDenial {
   readonly resource?: string;
   readonly agent?: string;
   readonly message?: string;
+  readonly fingerprint?: string;
 }
 
+export const MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3;
 export const PERMISSION_CONTINUE_PREFIX = "[OpenCode permission notice]";
+
+function canonicalizeForDigest(value: unknown, depth = 0): string {
+  if (depth > 4) return "\"[max-depth]\"";
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.slice(0, 32).map((item) => canonicalizeForDigest(item, depth + 1)).join(",")}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort().slice(0, 64);
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeForDigest(rec[k], depth + 1)}`).join(",")}}`;
+}
+
+/** Deterministic fingerprint of an individual denied operation for per-turn dedup and repeat detection. */
+export function permissionDenialFingerprint(
+  action: string,
+  tool: string,
+  resources: readonly string[],
+  input?: unknown,
+): string {
+  const payload = JSON.stringify({
+    action: action.trim().toLowerCase(),
+    tool: tool.trim().toLowerCase(),
+    resources: resources.map((r) => r.trim()),
+    input: input === undefined ? null : canonicalizeForDigest(input),
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 24);
+}
 const PERMISSION_REJECTION_MAX_DEPTH = 3;
 const PERMISSION_REJECTION_MESSAGE_MAX = 500;
 const TAG_KIND_MAP: Record<string, PermissionRejectionKind> = { BlockedError: "blocked", CorrectedError: "corrected", DeclinedError: "declined" };
@@ -217,15 +246,22 @@ function permissionDenialFields(denial: RecordedPermissionDenial) {
 }
 
 /** Builds the synthetic continuation prompt that tells the model how to proceed after a rejection. */
-export function buildPermissionContinuationPrompt(denial: RecordedPermissionDenial): string {
+export function buildPermissionContinuationPrompt(
+  denial: RecordedPermissionDenial,
+  previouslyDenied?: readonly string[],
+): string {
   const { action, tool, target, agent, message } = permissionDenialFields(denial);
   const targetText = target ? `, target ${target}` : "";
+  const extraDenied = (previouslyDenied ?? []).filter(Boolean).slice(-6);
+  const historyNote = extraDenied.length > 1
+    ? ` Previously denied in this turn (do not retry or circumvent): ${extraDenied.join("; ")}.`
+    : "";
   if (denial.kind === "corrected") {
-    return `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText})${message ? ` with feedback: ${message}` : " without feedback"}. Follow the user's feedback and continue the task without performing the rejected action.`;
+    return `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText})${message ? ` with feedback: ${message}` : " without feedback"}. Follow the user's feedback and continue the task without performing the rejected action.${historyNote}`;
   }
   const agentText = agent ? `, active agent ${agent}` : "";
   const reasonText = message ? ` with reason: ${message}` : "";
-  return `${PERMISSION_CONTINUE_PREFIX} OpenCode's permission policy denied ${action} (tool ${tool}${targetText}${agentText})${reasonText}. Do not repeat or circumvent the denied action. Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.`;
+  return `${PERMISSION_CONTINUE_PREFIX} OpenCode's permission policy denied ${action} (tool ${tool}${targetText}${agentText})${reasonText}. Do not repeat or circumvent the denied action. Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.${historyNote}`;
 }
 
 /** Builds the user-facing notice used when a silent rejection cannot auto-continue. */

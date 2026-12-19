@@ -70,9 +70,20 @@ All tests ran offline/isolated with zero model prompts (`modelCalls: 0` / `model
 
 ## 5. Rollback Procedure
 
-1. If any issue is observed, restore **only** the prior `plugins[].package` reference pointing to the untouched `agy-client-0.7.1` vendor directory.
-2. Preserve both package directories, DB/cache, sessions, and logs/evidence for audit.
-3. **Important operational step:** because baseline `0.7.1` does not include `catalog.3`'s pre-spawn Helium execution HOLD, switch any session whose persisted model is `gemini-helium` (or any variant) to another already-approved model before sending a prompt after rollback.
+1. **Mandatory read-only preflight gate:** run:
+   ```powershell
+   node scripts/check-catalog-rollback.mjs <path-to-opencode.db>
+   ```
+   - Exit `0` (`safeToRollback: true`): no persisted session in `session_v2`/`session` or plugin KV state retains `gemini-helium`.
+   - Exit `2` (`ROLLBACK_BLOCKED`): **stop rollback.** Have the owner switch the listed sessions away from `gemini-helium` to another approved model (preserving session history and content), then re-run the gate until it exits `0`.
+   - Never silently fall back or overwrite session history.
+   - Note: `scripts/verify-catalog-backport-isolation.mjs` now also sends `Connection: close` and destroys child stdio pipes / unrefs managed children so the test runner exits cleanly without dangling handles.
+2. Restore **only** the prior `plugins[].package` reference pointing to the untouched `agy-client-0.7.1` vendor directory.
+3. Preserve both package directories, DB/cache, sessions, and logs/evidence for audit.
+
+### Scope Decision: `0.7.1-catalog.3` vs Stop-on-Deny Fix
+- Keep `0.7.1-catalog.3` as a **catalog-only minimal patch** (3 files, +45 / -17 lines, verified reproducible and unpacked).
+- Do **not** mix the stop-on-deny continuation fix (`src/session-permissions.ts` + `src/session-bridge.ts`) into the `0.7.1` catalog patch; it lives on `windows/guardian-binding-prep-20261218` (`0.8.0` line) for clean separation and independent review.
 
 ## 6. Owner Operations & Approvals Required
 

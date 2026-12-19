@@ -1,6 +1,6 @@
 # Investigation: Gemini Stopping After Permission Denial in OpenCode/ACP
 
-Status: **source-code root cause identified — formal fix pending (no permission relaxation applied).**
+Status: **fixed on `windows/guardian-binding-prep-20261218` (synthetic tests PASS; live ACP acceptance pending).**
 
 ## Problem Summary
 When running Gemini via OpenCode + `opencode-agy-client` + ACP, a permission denial (e.g., command outside sandbox) can terminate the entire task turn. By contrast, official Antigravity GUI continues independent tasks cleanly after an individual operation failure or denial.
@@ -27,8 +27,18 @@ Evidence in `src/acp-client.ts`, `src/session-bridge.ts`, and `src/session-permi
 4. **Exception handling (`src/session-bridge.ts:2933-2941`)**
    - If `liveProc.prompt()` rejects with an error, a cancelled turn finishes with `"cancelled"/"stop"`, and any other error terminates the stream via `finishControllerWithError` and clears `s.activeTurn`.
 
-## Direction for Future Formal Fix (Do Not Relax Permissions)
-- Distinguish a single denied tool call (`reject_once`) from a session/turn cancellation (`cancelled`).
-- Ensure denials that should allow independent work to continue are propagated as recoverable tool-level errors rather than session stops, while **never** retrying, circumventing, or weakening the denied operation.
-- Review the `declined` classification and the hard cap of `permissionAutoContinuesInUserTurn < 1` so multiple independent denied calls do not abort unrelated permitted work.
-- Add targeted tests verifying that a denied operation fails closed while unrelated permitted operations in the same plan still proceed.
+## Implemented Fix Summary
+- Added deterministic `permissionDenialFingerprint(action, tool, resources, input)` and `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN = 3` in `src/session-permissions.ts`.
+- Extended `buildPermissionContinuationPrompt(denial, previouslyDenied)` to remind the model of all previously denied ops in the current user turn (do not retry or circumvent).
+- In `src/session-bridge.ts`:
+  - Track `deniedPermissionFingerprintsInUserTurn`, `continuedPermissionFingerprintsInUserTurn`, and `deniedPermissionSummariesInUserTurn` on `BridgeSession` (reset on new user turn / session reset; preserved across history rebuild on continuation turns).
+  - Record `lastPermissionDenial` (`kind: "blocked"`) and fingerprint on native `delete`/`move` callback refusal.
+  - Short-circuit repeated requests matching an already-denied fingerprint in the same user turn without re-asserting OpenCode/user permission.
+  - Fixed a real bug at turn completion: check `!cancelled` (covering both `turn.cancelled` and ACP `stopReason === "cancelled"`) instead of only `!turn.cancelled`, because `mapAcpStopReason("cancelled").unified` returns `"stop"`.
+  - Allow up to `MAX_DISTINCT_PERMISSION_CONTINUES_PER_TURN` (3) distinct policy/corrected denials to auto-continue per user turn while stopping immediately on repeated identical operations, `Permission.DeclinedError`, ambiguous `cancelled`, API/transport errors, global block, or cooldown.
+- **Quota impact note:** each auto-continuation triggers an additional external model turn via `ctx.session.synthetic({ delivery: "queue", resume: true })` (capped at 3 distinct continuations per user turn).
+
+## Verification
+- `bun test test/permission-continuation.test.ts`: **6/6 pass** (29 assertions).
+- `npm run typecheck`: **PASS** (0 errors).
+- Targeted regression (`guardrails`, `prompt-guard`, `permission-continuation`, `review-mode-catalog`, `guardian-binding`): **216/218 pass** (all permission/continuation/guardrail tests pass; 2 unrelated pre-existing failures on Windows sandbox temp-dir MCP handover and symlink privilege).

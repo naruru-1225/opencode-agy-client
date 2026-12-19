@@ -60,7 +60,7 @@ async function run(label, packageDir, requireHelium) {
   async function request(route, method = "GET", body) {
     const url = new URL(route, `http://127.0.0.1:${port}`);
     url.searchParams.set("location[directory]", workspace);
-    const response = await fetch(url, { method, headers: { Authorization: authorization, "Content-Type": "application/json" },
+    const response = await fetch(url, { method, headers: { Authorization: authorization, "Content-Type": "application/json", Connection: "close" },
       ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(3000) });
     const text = await response.text();
     let json;
@@ -105,6 +105,9 @@ async function run(label, packageDir, requireHelium) {
     return state;
   } finally {
     if (child.pid && child.exitCode === null) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref?.();
     fs.writeFileSync(path.join(root, `rollout-${label}.log`), logs);
   }
 }

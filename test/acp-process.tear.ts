@@ -87,8 +87,8 @@ function handle(message) {
       id: message.id,
       result: {
         sessionId: "mode-session",
-        modes: {
-          currentModeId,
+        modes: params.cwd === "missing-modes" ? undefined : {
+          currentModeId: params.cwd === "unknown-current" ? "unknown" : currentModeId,
           availableModes: malformed
             ? "default"
             : unsupported
@@ -105,7 +105,7 @@ function handle(message) {
       jsonrpc: "2.0",
       id: message.id,
       result: {
-        sessionId: message.method === "session/resume" ? params.sessionId : "forked-session",
+        sessionId: params.cwd === "fork-no-id" ? undefined : params.cwd === "resume-wrong-id" ? "wrong-session" : params.cwd === "fork-same-id" ? params.sessionId : message.method === "session/resume" ? params.sessionId : "forked-session",
         modes: {
           currentModeId,
           availableModes: [{ id: "default", name: "Default" }, { id: "auto", name: "Auto" }],
@@ -246,6 +246,7 @@ type Action =
   | { readonly op: "reviewModeMalformed" }
   | { readonly op: "reviewModeSetFailure" }
   | { readonly op: "reviewModeUnconfirmed" }
+  | { readonly op: "reviewModeInvalidLifecycle" }
   | { readonly op: "holdAndAbort" }
   | { readonly op: "holdAndTimeout" }
   | { readonly op: "hold" }
@@ -433,6 +434,37 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
         if (app.disposed || app.crashed || app.proc.isClosed) return;
         throw error;
       }
+      });
+      return;
+    }
+
+    if (action.op === "reviewModeInvalidLifecycle") {
+      await withScenarioLock(app, async () => {
+        if (app.disposed || app.proc.isClosed) return;
+        try {
+          await app.proc.request("test/resetModeState", {}, 3000);
+          for (const invoke of [
+            () => app.proc.newSession("missing-modes"),
+            () => app.proc.newSession("unknown-current"),
+            () => app.proc.resumeSession("original-session", "resume-wrong-id"),
+            () => app.proc.forkSession("original-session", "fork-no-id"),
+            () => app.proc.forkSession("original-session", "fork-same-id"),
+            () => app.proc.setConfigOption("mode-session", "mode", "auto"),
+          ]) {
+            let rejected = false;
+            try { await invoke(); } catch { rejected = true; }
+            assert(rejected, "native-review-mode-invalid-lifecycle", "invalid mode or session identity was accepted");
+          }
+          await app.proc.newSession("already-default");
+          try { await app.proc.setConfigOption("mode-session", "mode", "auto"); } catch {}
+          let reason = "";
+          try { await app.proc.prompt("mode-session", [], { timeoutMs: 1000 }); }
+          catch (error) { reason = error instanceof Error ? error.message : String(error); }
+          assert(reason.includes("review mode is not verified"), "native-review-mode-config-invalidates", `unexpected prompt outcome: ${reason}`);
+        } catch (error) {
+          if (app.disposed || app.crashed || app.proc.isClosed) return;
+          throw error;
+        }
       });
       return;
     }
@@ -768,6 +800,7 @@ export default test<Action>({
       choice({ op: "reviewModeMalformed" }, 1),
       choice({ op: "reviewModeSetFailure" }, 1),
       choice({ op: "reviewModeUnconfirmed" }, 1),
+      choice({ op: "reviewModeInvalidLifecycle" }, 1),
       choice({ op: "echo", splitUtf8: false }, 3),
       choice({ op: "echo", splitUtf8: true }, 4),
       choice({ op: "holdAndAbort" }, 2),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildModelCatalog, isReviewModeConfirmed, resolveAcpModelTarget } from "../src/acp-client.js";
+import { isCatalogStale } from "../src/session-bridge.js";
 
 describe("review mode confirmation", () => {
   test("does not mistake a successful empty set_mode response for effective mode", () => {
@@ -12,6 +13,14 @@ describe("review mode confirmation", () => {
 });
 
 describe("dynamic ACP catalog", () => {
+  test("expires missing, old, and future catalog timestamps", () => {
+    const now = 2_000_000_000;
+    expect(isCatalogStale(undefined, now)).toBe(true);
+    expect(isCatalogStale(now + 1, now)).toBe(true);
+    expect(isCatalogStale(now - 86_400_000, now)).toBe(true);
+    expect(isCatalogStale(now - 1, now)).toBe(false);
+  });
+
   test("preserves advertised complete Helium model IDs", () => {
     const ids = ["low", "medium", "high", "xhigh"].map((x) => `gemini-helium-${x}`);
     const catalog = buildModelCatalog({ models: { availableModels: ids.map((modelId) => ({ modelId })) } });
@@ -32,7 +41,7 @@ describe("dynamic ACP catalog", () => {
   test("rejects malformed top-level lists without inventing IDs", () => {
     expect(() => buildModelCatalog({ models: { availableModels: {} } })).toThrow();
     expect(() => buildModelCatalog({ configOptions: {} })).toThrow();
-    const catalog = buildModelCatalog({ models: { availableModels: [{ modelId: "example-model" }, {}] } });
-    expect(catalog.map((model) => model.id)).toEqual(["example-model"]);
+    expect(() => buildModelCatalog({ models: { availableModels: [{ modelId: "example-model" }, {}] } })).toThrow();
+    expect(() => buildModelCatalog({ configOptions: [{ id: "model", options: [{}] }] })).toThrow();
   });
 });

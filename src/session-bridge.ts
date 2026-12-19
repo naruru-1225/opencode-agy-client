@@ -143,6 +143,10 @@ const CANCELLED_PERMISSION_TOMBSTONE_TTL_MS = 60_000;
 const MAX_PERMISSION_REQUEST_BYTES = 128 * 1024;
 const SESSION_STRING_FIELDS = [["injectedAgentInstructions", KEY_PREFIX.agent], ["injectedOpenCodeInstructionsHash", KEY_PREFIX.instructions], ["lastOpenCodeDate", KEY_PREFIX.date]] as const;
 const CATALOG_STORAGE_KEY = "opencode-agy-client:catalog:v1", INTEGRATION_MIGRATED_STORAGE_KEY = "opencode-agy-client:integration-migrated:v1";
+const CATALOG_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const isCatalogStale = (refreshedAt: unknown, now = Date.now()): boolean =>
+  typeof refreshedAt !== "number" || !Number.isFinite(refreshedAt) || refreshedAt <= 0 ||
+  refreshedAt > now || now - refreshedAt >= CATALOG_REFRESH_INTERVAL_MS;
 const COOLDOWN_STORAGE_KEY = "opencode-agy-client:cooldowns:v1", INTERRUPTED_TURNS_STORAGE_KEY = "opencode-agy-client:interrupted-turns";
 const RELOAD_RESUME_TTL_MS = 60_000, BATCH_COALESCE_MAX_WAIT_MS = 120_000, BATCH_FLUSH_MARKER = "[opencode-agy-client:batch-flush]";
 const REVERSE_REQUEST_TIMEOUT_MS = 5 * 60_000, MAX_CONCURRENT_ACP_TURNS = 3, TOOL_HEARTBEAT_FIRST_MS = 60_000, TOOL_HEARTBEAT_INTERVAL_MS = 60_000;
@@ -659,6 +663,7 @@ export class AgySessionBridge {
   private probedThoughtLevels = new Map<string, readonly string[]>();
   private contextLimitsByModel = new Map<string, number>();
   private catalogHydratedFromSource = false;
+  private catalogRefreshedAt = 0;
   private catalogWriteChain: Promise<void> = Promise.resolve();
   private catalogProbePromise?: Promise<AgyProbeOutcome>;
   private catalogProbeAbort?: AbortController;
@@ -992,16 +997,16 @@ export class AgySessionBridge {
     this.lastAuthIdentity && this.lastAuthIdentity !== auth.identity ? "auth-changed" : this.activeConnectionKey() !== probeConnKey ? "connection-changed" : undefined;
 
   hasHydratedCatalog = () => this.catalogHydratedFromSource;
-  canStartEmptyCatalogProbe = () => !this.disposed && !this.catalogHydratedFromSource && !isTempDirectory(this.defaultCwd) && Boolean(this.activeSourceConnection) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
+  canStartEmptyCatalogProbe = () => !this.disposed && (!this.catalogHydratedFromSource || isCatalogStale(this.catalogRefreshedAt)) && !isTempDirectory(this.defaultCwd) && Boolean(this.activeSourceConnection) && Boolean((() => { const d = this.resolveBinaryDiagnosticFn(); return d.path && !d.error; })());
 
   async maybeStartEmptyCatalogProbe(): Promise<AgyProbeOutcome> {
     if (this.disposed) return { status: "skipped", reason: "disposed" };
-    if (this.catalogHydratedFromSource) return { status: "skipped", reason: "catalog-hydrated" };
+    if (this.catalogHydratedFromSource && !isCatalogStale(this.catalogRefreshedAt)) return { status: "skipped", reason: "catalog-hydrated" };
     if (isTempDirectory(this.defaultCwd)) return { status: "skipped", reason: "temp-directory" };
     const diag = this.resolveBinaryDiagnosticFn();
     if (diag.error || !diag.path) return { status: "skipped", reason: diag.error ? "binary-invalid" : "binary-missing" };
     const activeConn = this.activeSourceConnection ?? (await this.ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined));
-    return activeConn ? this.probeCatalogAndHealth({ force: false }) : { status: "skipped", reason: "no-active-connection" };
+    return activeConn ? this.probeCatalogAndHealth({ force: true }) : { status: "skipped", reason: "no-active-connection" };
   }
 
   probeCatalogAndHealth(options?: { readonly force?: boolean }): Promise<AgyProbeOutcome> {
@@ -1051,7 +1056,9 @@ export class AgySessionBridge {
       const stale = this.catalogProbeStaleReason(auth, probeConnKey);
       if (stale) { this.scheduleCatalogReprobe(); return { status: "skipped", reason: stale }; }
       if (typeof res?.agentVersion === "string" && res.agentVersion.trim()) this.lastKnownAgyVersion = res.agentVersion.trim();
-      if (res && hasLiveModelSource(res)) { this.updateCatalogFromSessionData(res, undefined, probeConnKey); await this.catalogWriteChain; }
+      if (!res || !hasLiveModelSource(res)) return { status: "error", reason: "ACP returned no model catalog; the existing catalog was retained." };
+      buildModelCatalog(res);
+      this.updateCatalogFromSessionData(res, undefined, probeConnKey); await this.catalogWriteChain;
       if (!this.disposed && !signal.aborted && (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity)) await this.syncConnectionHealth().catch(() => {});
       return { status: "ok" };
     } catch (err) {
@@ -1096,20 +1103,24 @@ export class AgySessionBridge {
   };
 
   async hydrateCatalog(): Promise<void> {
-    const parsed = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
+    const raw = await this.storeGet(CATALOG_STORAGE_KEY);
+    const parsed = parseStoredCatalog(raw);
+    const refreshedAt = raw && typeof raw === "object" ? (raw as Record<string, unknown>).refreshedAt : undefined;
+    this.catalogRefreshedAt = typeof refreshedAt === "number" && Number.isFinite(refreshedAt) ? refreshedAt : 0;
     for (const [id, l] of parsed.contextLimits) this.contextLimitsByModel.set(id, l);
     for (const [id, lv] of parsed.probed) this.probedThoughtLevels.set(id, lv);
     if (parsed.models.length > 0) { this.catalog = parsed.models; this.catalogHydratedFromSource = true; }
   }
 
-  private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean } | undefined): void {
+  private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean; readonly refreshedAt?: number } | undefined): void {
     this.queueCatalogSync(async () => {
       const stored = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
       for (const [id, l] of stored.contextLimits) if (!this.contextLimitsByModel.has(id)) this.contextLimitsByModel.set(id, l);
       for (const [id, lv] of stored.probed) if (!this.probedThoughtLevels.has(id)) this.probedThoughtLevels.set(id, lv);
       const next = computeNext(stored);
       if (!next) return;
-      if (next.shouldWrite) await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed: Object.fromEntries(this.probedThoughtLevels), contextLimits: Object.fromEntries(this.contextLimitsByModel) });
+      if (next.shouldWrite) await this.ctx.storage.set(CATALOG_STORAGE_KEY, { version: 1, models: next.models, probed: Object.fromEntries(this.probedThoughtLevels), contextLimits: Object.fromEntries(this.contextLimitsByModel), refreshedAt: next.refreshedAt ?? this.catalogRefreshedAt });
+      if (next.refreshedAt !== undefined) this.catalogRefreshedAt = next.refreshedAt;
       if (next.reload) await this.reloadIfChanged();
     });
   }
@@ -1119,10 +1130,9 @@ export class AgySessionBridge {
     else if (res?.configOptions) this.lastSessionCatalogSource = { models: this.lastSessionCatalogSource?.models, configOptions: res.configOptions };
     const opts = Array.isArray(res?.configOptions) ? res.configOptions : [], modelOpt = opts.find((c: any) => c?.id === "model"), thoughtOpt = opts.find((c: any) => c?.id === "thought_level");
     const curModel = explicitModelId ?? (typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined);
-    let probedUpdated = false;
     if (curModel && thoughtOpt) {
       const levels = Array.isArray(thoughtOpt.options) ? thoughtOpt.options.map((o: any) => String(o?.value ?? "").trim()).filter(Boolean) : [];
-      if (JSON.stringify(this.probedThoughtLevels.get(curModel)) !== JSON.stringify(levels)) { this.probedThoughtLevels.set(curModel, levels); probedUpdated = true; }
+      if (JSON.stringify(this.probedThoughtLevels.get(curModel)) !== JSON.stringify(levels)) this.probedThoughtLevels.set(curModel, levels);
     }
     const source = this.lastSessionCatalogSource;
     if (!source || !hasLiveModelSource(source)) return;
@@ -1136,8 +1146,8 @@ export class AgySessionBridge {
       const catalogChanged = JSON.stringify(merged) !== JSON.stringify(this.catalog);
       this.catalog = merged;
       this.rememberConnectionCatalog(connKey, mergeDiscoveredCatalog(live, this.connectionCatalogCache.get(connKey) ?? [], this.contextLimitsByModel));
-      const shouldWrite = probedUpdated || catalogChanged || JSON.stringify(merged) !== JSON.stringify(stored.models) || this.probedThoughtLevels.size !== stored.probed.size || this.contextLimitsByModel.size !== stored.contextLimits.size;
-      return { models: merged, shouldWrite, reload: catalogChanged };
+      const refreshedAt = Date.now();
+      return { models: merged, shouldWrite: true, reload: catalogChanged, refreshedAt };
     });
   }
 

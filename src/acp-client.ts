@@ -141,10 +141,16 @@ export function buildModelCatalog(
   const rawConfig = sessionResult?.configOptions;
   if (rawAvailable !== undefined && !Array.isArray(rawAvailable)) throw new Error("Malformed ACP model catalog.");
   if (rawConfig !== undefined && !Array.isArray(rawConfig)) throw new Error("Malformed ACP config options.");
-  const available: Array<{ modelId: string; name?: string }> = (rawAvailable ?? []).filter((m: any) =>
-    m && typeof m.modelId === "string" && m.modelId.trim() && (m.name === undefined || typeof m.name === "string"));
+  if (Array.isArray(rawAvailable) && rawAvailable.some((m: any) =>
+    !m || typeof m.modelId !== "string" || !m.modelId.trim() || (m.name !== undefined && typeof m.name !== "string"))) {
+    throw new Error("Malformed ACP available model entry.");
+  }
+  const available: Array<{ modelId: string; name?: string }> = rawAvailable ?? [];
   const configOpts: Array<any> = rawConfig ?? [];
   const modelOpt = configOpts.find((c) => c?.id === "model"), thoughtOpt = configOpts.find((c) => c?.id === "thought_level");
+  if (modelOpt && (!Array.isArray(modelOpt.options) || modelOpt.options.some((o: any) => typeof o?.value !== "string" || !o.value.trim()))) {
+    throw new Error("Malformed ACP model configuration.");
+  }
   const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options)
     ? thoughtOpt.options.flatMap((o: any) => typeof o?.value === "string" && o.value.trim() ? [o.value] : [])
     : ["low", "medium", "high", "xhigh", "max"];

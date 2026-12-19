@@ -373,6 +373,13 @@ export default Plugin.define({
         if (input?.sessionID) await bridge.resetSession(input.sessionID, { reason: "Refreshed by /agy-refresh" });
         await emitCommandOutput(input?.sessionID, "agy-refresh", "Antigravity ACP session refreshed. Your OpenCode chat history is preserved; the next message will start a fresh ACP session with recent chat context carried over (up to 64 KB).");
       });
+      addCmd("agy-models-refresh", "Refresh the Antigravity model catalog without sending a prompt.", async (input) => {
+        const result = await bridge.probeCatalogAndHealth({ force: true });
+        const text = result.status === "ok"
+          ? "Antigravity catalog probe completed. Only models advertised by ACP are eligible for discovery; Router and Safety policies remain unchanged."
+          : `Antigravity catalog probe ${result.status}: ${result.reason}. Existing catalog was retained.`;
+        await emitCommandOutput(input?.sessionID, "agy-models-refresh", text);
+      });
       for (const { name, acpCommand, description } of commandTargets) {
         if (typeof ed.get === "function" && ed.get(name)) continue;
         addCmd(name, description, async (input) => {

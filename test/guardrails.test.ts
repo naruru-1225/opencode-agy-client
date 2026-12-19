@@ -4187,7 +4187,7 @@ describe("catalog and health probe", () => {
     readonly probeRunner?: (input: any) => Promise<any>;
     readonly createProc?: (opts: any) => any;
   }) {
-    const directory = options?.directory ?? process.cwd();
+    const directory = options?.directory ?? path.join(path.parse(process.cwd()).root, "opencode-synthetic-probe");
     const storage = createReloadTestStorage();
     if (options?.storedCatalog !== undefined) {
       void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
@@ -4382,11 +4382,12 @@ describe("catalog and health probe", () => {
     }
   });
 
-  test("skips startup probe when catalog was already hydrated from storage", async () => {
+  test("skips startup probe when a fresh catalog was hydrated from storage", async () => {
     let probeCalls = 0;
     const h = makeProbeHarness({
       storedCatalog: {
         version: 1,
+        refreshedAt: Date.now(),
         models: [
           {
             id: "gemini-cached",
@@ -4412,6 +4413,39 @@ describe("catalog and health probe", () => {
       expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
       expect(await h.bridge.probeCatalogAndHealth()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
       expect(probeCalls).toBe(0);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("refreshes a legacy catalog once and discovers new ACP model variants", async () => {
+    let probeCalls = 0;
+    const h = makeProbeHarness({
+      storedCatalog: {
+        version: 1,
+        models: [{ id: "gemini-old", name: "Old", defaultAcpModelId: "gemini-old", variants: [] }],
+        probed: {},
+        contextLimits: {},
+      },
+      probeRunner: async () => {
+        probeCalls += 1;
+        return {
+          models: { availableModels: ["low", "medium", "high", "xhigh"].map((level) => ({ modelId: `gemini-helium-${level}` })) },
+          configOptions: [{ id: "model", options: [{ value: "gemini-helium", name: "Helium" }] }],
+        };
+      },
+    });
+    try {
+      await h.bridge.hydrateCatalog();
+      await h.bridge.resolveAuth();
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(true);
+      expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "ok" });
+      expect(h.bridge.getModels().find((m) => m.id === "gemini-helium")?.variants.map((v) => v.id))
+        .toEqual(["low", "medium", "high", "xhigh"]);
+      expect(h.bridge.canStartEmptyCatalogProbe()).toBe(false);
+      expect(probeCalls).toBe(1);
+      const saved = await h.storage.get("opencode-agy-client:catalog:v1");
+      expect(typeof saved.refreshedAt).toBe("number");
     } finally {
       await h.bridge.disposeAll({ allowHandover: false });
     }

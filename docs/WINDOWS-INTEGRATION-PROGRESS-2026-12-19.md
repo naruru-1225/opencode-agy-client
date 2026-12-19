@@ -3,6 +3,55 @@
 Status: development checkpoint; not independently reviewed, installed, or accepted.
 This is not the common Router design authority.
 
+## Follow-up: isolated Helium discovery
+
+The installed 0.7.1 catalog cache was last updated on 2026-12-15 and contained
+no Helium; its startup path skips a probe when a catalog has already been
+hydrated. In a separately created directory, the official ACP 1.6.1
+`initialize` and `session/new` returned `gemini-helium` and its four
+low/medium/high/xhigh IDs. No prompt was sent. Both the installed 0.7.1 parser
+and the development parser normalize that saved response into the base model
+and four variants. This establishes stale catalog plus the startup skip as an
+explanation for the missing entry; the already-running UI/backend's exact
+loaded state was not independently observed.
+
+Development now treats missing, future or 24-hour-old catalog timestamps as
+stale, performs at most one existing startup probe when a supported active
+connection and workspace are present, and saves a freshness timestamp only
+after a model source is received. `/agy-models-refresh` requests a fresh ACP
+catalog without a model prompt. The probe respects the existing global
+cooldown, auth and connection guards; it does not grant Router eligibility.
+No installed plugin or profile was modified.
+
+An isolated ACP config-only trial set `model=gemini-helium`, then
+`thought_level=low` and `medium`. Each corresponding response reported the
+requested `currentValue`. This is not a generated response or proof of the
+model used for inference. No safe tool-disabled execution boundary was
+established, so no Helium prompt was sent. The actual Helium quota relationship
+to Hydrogen is unknown.
+
+The isolated ACP 1.6.1 session reported its initial current mode as `default`.
+A `session/set_mode` request for `default` returned an empty object and no
+current-mode notification before the response. An empty set response therefore
+cannot establish a changed effective mode. New/resumed/forked sessions reporting
+another mode remain stopped unless a trustworthy confirmation is available.
+No prompt or file operation was performed in this mode trial.
+
+On the follow-up branch the complete Bun test suite was run with a unique
+test-owned temporary root: 468/468 passed. A startup probe test's default
+workspace had implicitly depended on the process cwd being outside the system
+temporary directory; its synthetic non-temp workspace is now explicit.
+The previous 460/462 failure log was unavailable, so this does not prove the
+identity of both previously reported failures.
+
+CORE `f907cb3b326bd7d89c43c79fdb0c8ebf8530623e` adds a first-release candidate
+record only: code commit `6b99f33b0c4371a8aac129faab661718fce2a608`, version
+`0.1.0`, and candidate manifest SHA-256
+`ee0ce73256e23a1c8828fafce18b92677c25f2487015fb039657a87600672d8b`.
+The signer, production key, enrollment, release and activation remain
+unapproved. Do not repeat the distribution implementation or interpret the
+candidate as release authorization.
+
 ## Safety and runtime
 
 Antigravity internal formal review or CORE Guardian may provide the review path.

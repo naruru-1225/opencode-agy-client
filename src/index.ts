@@ -177,9 +177,10 @@ export default Plugin.define({
     if (guardianCfg && typeof guardianCfg === "object" && !Array.isArray(guardianCfg) && (guardianCfg as Record<string, unknown>).enabled === true) {
       const gRec = guardianCfg as Record<string, unknown>;
       const pythonExecutable = typeof gRec.pythonExecutable === "string" ? gRec.pythonExecutable.trim() : "";
+      const codexExecutable = typeof gRec.codexExecutable === "string" && gRec.codexExecutable.trim() ? gRec.codexExecutable.trim() : undefined;
       const storeDir = typeof gRec.storeDir === "string" && gRec.storeDir.trim() ? gRec.storeDir.trim() : undefined;
       const guardianSession = pythonExecutable
-        ? await createVerifiedActiveGuardianSession({ pythonExecutable, storeDir, requireSignedTag: true })
+        ? await createVerifiedActiveGuardianSession({ pythonExecutable, codexExecutable, storeDir, requireSignedTag: true })
         : { ok: false as const, reasonCode: "capabilities_probe_failed" as const, detail: "guardian.pythonExecutable is required" };
       if ("reasonCode" in guardianSession) {
         bridge.addStartupWarning("guardian", `Guardian verification failed (fail-closed): ${guardianSession.reasonCode}`);

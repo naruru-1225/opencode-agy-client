@@ -471,6 +471,7 @@ export function evaluateCombinedOperationReview(input: {
 export async function createVerifiedActiveGuardianSession(options: {
   readonly storeDir?: string;
   readonly pythonExecutable: string;
+  readonly codexExecutable?: string;
   readonly nowMs?: number;
   readonly requireSignedTag?: boolean;
   readonly timeoutMs?: number;
@@ -501,6 +502,7 @@ export async function createVerifiedActiveGuardianSession(options: {
     capabilities = await probeGuardianCapabilities({
       adapterRoot: resolved.adapterRoot,
       pythonExecutable: options.pythonExecutable,
+      codexExecutable: options.codexExecutable,
       timeoutMs: options.timeoutMs,
       abortSignal: options.abortSignal,
     });
@@ -514,6 +516,7 @@ export async function createVerifiedActiveGuardianSession(options: {
   const port = createCoreGuardianSubprocessPort({
     adapterRoot: resolved.adapterRoot,
     pythonExecutable: options.pythonExecutable,
+    codexExecutable: options.codexExecutable,
     timeoutMs: options.timeoutMs,
     abortSignal: options.abortSignal,
   });

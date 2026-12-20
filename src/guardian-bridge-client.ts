@@ -45,8 +45,10 @@ export interface GuardianCapabilities {
 export interface GuardianBridgeClientOptions {
   /** Absolute path to the verified CORE Guardian adapter root (contains `core_guardian/`). */
   readonly adapterRoot: string;
-  /** Python 3.11-3.15 executable path. */
+  /** Optional Python 3.11-3.15 executable path. */
   readonly pythonExecutable: string;
+  /** Optional absolute path to bundled `codex.exe` (prepended to child PATH only). */
+  readonly codexExecutable?: string;
   /** Optional bridge module name; defaults to `"core_guardian.bridge"`. */
   readonly moduleName?: string;
   /** Per-call timeout in milliseconds; defaults to 10,000 ms. */
@@ -100,6 +102,7 @@ export function computeGuardianRequestDigest(input: {
 function validateAdapterOptions(options: GuardianBridgeClientOptions): {
   adapterRoot: string;
   pythonExecutable: string;
+  codexExecutable?: string;
   moduleName: string;
   timeoutMs: number;
 } {
@@ -113,6 +116,16 @@ function validateAdapterOptions(options: GuardianBridgeClientOptions): {
   if (typeof options.pythonExecutable !== "string" || !options.pythonExecutable.trim()) {
     throw new Error("Guardian pythonExecutable is required");
   }
+  let codexExecutable: string | undefined;
+  if (options.codexExecutable !== undefined) {
+    if (typeof options.codexExecutable !== "string" || !path.isAbsolute(options.codexExecutable)) {
+      throw new Error("Guardian codexExecutable must be an absolute path");
+    }
+    codexExecutable = path.resolve(options.codexExecutable);
+    if (!existsSync(codexExecutable)) {
+      throw new Error("Guardian codexExecutable does not exist");
+    }
+  }
   const moduleName = options.moduleName ?? "core_guardian.bridge";
   if (!/^[A-Za-z_][A-Za-z0-9_.]*$/u.test(moduleName)) {
     throw new Error("Guardian moduleName is invalid");
@@ -121,16 +134,21 @@ function validateAdapterOptions(options: GuardianBridgeClientOptions): {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000) {
     throw new Error("Guardian timeoutMs must be an integer between 100 and 120000");
   }
-  return { adapterRoot, pythonExecutable: options.pythonExecutable.trim(), moduleName, timeoutMs };
+  return { adapterRoot, pythonExecutable: options.pythonExecutable.trim(), codexExecutable, moduleName, timeoutMs };
 }
 
-function buildBridgeEnv(adapterRoot: string): NodeJS.ProcessEnv {
+function buildBridgeEnv(adapterRoot: string, codexExecutable?: string): NodeJS.ProcessEnv {
   const existingPythonPath = process.env.PYTHONPATH;
   const pythonPath = existingPythonPath
     ? `${adapterRoot}${path.delimiter}${existingPythonPath}`
     : adapterRoot;
+  const existingPath = process.env.PATH ?? "";
+  const childPath = codexExecutable
+    ? `${path.dirname(codexExecutable)}${existingPath ? `${path.delimiter}${existingPath}` : ""}`
+    : existingPath;
   return {
     ...process.env,
+    PATH: childPath,
     PYTHONPATH: pythonPath,
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONUTF8: "1",
@@ -194,7 +212,7 @@ function runBridgeOnce(
     }
     const child = spawn(cfg.pythonExecutable, args, {
       cwd: cfg.adapterRoot,
-      env: buildBridgeEnv(cfg.adapterRoot),
+      env: buildBridgeEnv(cfg.adapterRoot, cfg.codexExecutable),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

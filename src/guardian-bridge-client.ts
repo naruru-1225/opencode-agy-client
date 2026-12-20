@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -55,6 +55,31 @@ export interface GuardianBridgeClientOptions {
   readonly timeoutMs?: number;
   /** Optional cancellation signal for an in-flight review call. */
   readonly abortSignal?: AbortSignal;
+}
+
+/**
+ * Safely discover the latest installed Windows `OpenAI.Codex` Appx bundled
+ * `codex.exe` without mutating global PATH or copying binaries.
+ * Returns `undefined` on non-Windows platforms or if not found.
+ */
+export function discoverBundledCodexExecutable(): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  try {
+    const out = execFileSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        "Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation",
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    if (!out) return undefined;
+    const candidate = path.join(out, "app", "resources", "codex.exe");
+    return existsSync(candidate) ? path.resolve(candidate) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

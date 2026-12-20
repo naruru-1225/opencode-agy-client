@@ -93,11 +93,18 @@ $env:OPENCODE_DISABLE_AUTOUPDATE = "true"
 $env:OPENCODE_PASSWORD = $password
 
 if ($SyntheticAcp) {
-  $shimPath = Join-Path $ProfileRoot "synthetic-agy.cmd"
-  Set-Content -Path $shimPath -Value "@echo off`r`nbun `"$syntheticServer`" %*`r`n" -Encoding ASCII
-  $env:AGY_BIN = $shimPath
+  $oldShim = Join-Path $ProfileRoot "synthetic-agy.cmd"
+  if (Test-Path $oldShim) { Remove-Item $oldShim -Force -ErrorAction SilentlyContinue }
+  $exePath = Join-Path $ProfileRoot "synthetic-agy.exe"
+  $bunExe = (Get-Command bun -ErrorAction Stop).Source
+  Write-Host "Compiling synthetic ACP server to native executable (no shell:true): $exePath"
+  & $bunExe build --compile $syntheticServer --outfile $exePath
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exePath)) {
+    throw "Failed to compile synthetic ACP server to $exePath"
+  }
+  $env:AGY_BIN = $exePath
   $env:ANTIGRAVITY_ACP_AUTH_METHOD = "oauth-personal"
-  Write-Host "Using SYNTHETIC ACP backend (zero real model calls, zero credentials): $shimPath"
+  Write-Host "Using SYNTHETIC ACP native executable (zero real model calls, zero credentials): $exePath"
 }
 
 Write-Host "Isolated OpenCode 0.8.0 GUI acceptance server starting on http://127.0.0.1:$Port"

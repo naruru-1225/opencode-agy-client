@@ -49,6 +49,7 @@ using Microsoft.Win32.SafeHandles;
 public static class AcpStdioBridge {
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint CREATE_SUSPENDED = 0x00000004;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private static readonly IntPtr PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = (IntPtr)0x00020009;
@@ -86,6 +87,7 @@ public static class AcpStdioBridge {
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetExitCodeProcess(IntPtr h, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern uint ResumeThread(IntPtr hThread);
     [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
     [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, int TokenInformationLength, out int ReturnLength);
     private const uint TOKEN_QUERY = 0x0008;
@@ -167,12 +169,14 @@ public static class AcpStdioBridge {
             si.StartupInfo.hStdError = errW;
             si.lpAttributeList = attrList;
 
-            uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+            uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
             if (!CreateProcessW(exe, new StringBuilder(cmdLine), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, cwd, ref si, out pi))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
 
             try {
                 VerifyLiveProcessAppContainer(pi.hProcess, expectedSid);
+                if (ResumeThread(pi.hThread) == unchecked((uint)-1))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
             } catch {
                 TerminateProcess(pi.hProcess, 1);
                 throw;

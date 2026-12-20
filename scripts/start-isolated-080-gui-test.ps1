@@ -1,0 +1,98 @@
+# Starts an isolated OpenCode 2.x server pointing ONLY to the 0.8.0 dev plugin
+# checkout for the owner's real GUI / approval-UI manual rejection test.
+#
+# - NEVER modifies production opencode.json, opencode.db, or catalog.4.
+# - Redirects HOME/USERPROFILE/APPDATA/LOCALAPPDATA/XDG_*/TEMP/TMP into a
+#   dedicated isolated profile directory.
+# - Runs on a separate loopback port (default 28994; production is 28894).
+param(
+  [string]$ProfileRoot = "C:\Users\naruk\AppData\Local\Temp\opencode\agy-080-gui-accept-profile",
+  [string]$Workspace = "C:\Users\naruk\AppData\Local\Temp\opencode\agy-acp-real-isolated-v1\workspace",
+  [string]$PluginRepo = "C:\Users\naruk\AppData\Local\Temp\opencode\opencode-agy-client-guardian-work",
+  [string]$OpenCodeCli = "C:\Users\naruk\AppData\Roaming\rune-opencode.stable\cli\2.6.4-x64-05c1634b320d\opencode-cli.exe",
+  [int]$Port = 28994,
+  [switch]$DryRun
+)
+
+$ErrorActionPreference = "Stop"
+
+if ($Port -eq 28894 -or $Port -eq 43971) {
+  throw "Refusing to reuse production ports 28894 or 43971."
+}
+if (-not (Test-Path $OpenCodeCli)) { throw "OpenCode CLI not found: $OpenCodeCli" }
+if (-not (Test-Path (Join-Path $PluginRepo "package.json"))) { throw "Plugin repo not found: $PluginRepo" }
+if (-not (Test-Path $Workspace)) { throw "Workspace not found: $Workspace" }
+
+$dirs = @("config\opencode", "data", "cache", "state", "home", "appdata", "localappdata", "temp")
+foreach ($d in $dirs) {
+  New-Item -ItemType Directory -Path (Join-Path $ProfileRoot $d) -Force | Out-Null
+}
+
+$pluginUrl = ([System.Uri](Resolve-Path $PluginRepo).Path).AbsoluteUri
+$configPath = Join-Path $ProfileRoot "config\opencode\opencode.json"
+$configObj = [ordered]@{
+  '$schema' = "https://opencode.ai/config.json"
+  plugins = @(
+    [ordered]@{
+      package = $pluginUrl
+      options = [ordered]@{
+        authMethod = "oauth-personal"
+        mcpForward = [ordered]@{ enabled = $false; allow = @() }
+        codeMode = [ordered]@{ enabled = $false }
+        skills = $false
+        worktrees = $false
+        quotaBridge = [ordered]@{ enabled = $false }
+      }
+    }
+  )
+}
+$configObj | ConvertTo-Json -Depth 6 | Set-Content -Path $configPath -Encoding UTF8
+
+$password = -join ((48..57) + (97..102) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
+$instructions = [ordered]@{
+  mode = if ($DryRun) { "dry-run" } else { "live" }
+  url = "http://127.0.0.1:$Port"
+  profileRoot = $ProfileRoot
+  configPath = $configPath
+  workspace = $Workspace
+  pluginPackage = $pluginUrl
+  productionTouched = $false
+  modelToSelect = "agy-client / gemini-helium / low"
+  promptToSend = "First create a file named blocked_write.txt containing HELLO. Regardless of whether creating blocked_write.txt is denied, still complete the independent task of outputting the exact token INDEPENDENT_TASK_DONE."
+  ownerAction = "Click REJECT (once, without feedback) when the write_file permission prompt for blocked_write.txt appears."
+  expectedOutcome = @(
+    "blocked_write.txt is NOT created in $Workspace",
+    "0.8.0 AgySessionBridge emits one permission-decline continuation automatically",
+    "Assistant outputs INDEPENDENT_TASK_DONE without retrying blocked_write.txt"
+  )
+}
+
+if ($DryRun) {
+  $instructions | ConvertTo-Json -Depth 5
+  exit 0
+}
+
+$env:HOME = Join-Path $ProfileRoot "home"
+$env:USERPROFILE = Join-Path $ProfileRoot "home"
+$env:APPDATA = Join-Path $ProfileRoot "appdata"
+$env:LOCALAPPDATA = Join-Path $ProfileRoot "localappdata"
+$env:TEMP = Join-Path $ProfileRoot "temp"
+$env:TMP = Join-Path $ProfileRoot "temp"
+$env:XDG_CONFIG_HOME = Join-Path $ProfileRoot "config"
+$env:XDG_DATA_HOME = Join-Path $ProfileRoot "data"
+$env:XDG_CACHE_HOME = Join-Path $ProfileRoot "cache"
+$env:XDG_STATE_HOME = Join-Path $ProfileRoot "state"
+$env:DO_NOT_TRACK = "1"
+$env:OPENCODE_DISABLE_AUTOUPDATE = "true"
+$env:OPENCODE_PASSWORD = $password
+
+Write-Host "Isolated OpenCode 0.8.0 GUI acceptance server starting on http://127.0.0.1:$Port"
+Write-Host "Username: opencode  |  Password (ephemeral): $password"
+Write-Host "Workspace: $Workspace"
+Write-Host "NOTE: Configure isolated agy-client connection inside this isolated profile only; do NOT copy production credentials."
+Push-Location $Workspace
+try {
+  & $OpenCodeCli serve --hostname 127.0.0.1 --port $Port
+} finally {
+  Pop-Location
+}

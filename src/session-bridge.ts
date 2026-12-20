@@ -199,6 +199,8 @@ interface ParkedProcessEntry {
   readonly sessionID: string; readonly proc: AcpProcess; readonly cwd: string; readonly authIdentity?: string;
   readonly lastContextUsed?: number; readonly lastActiveAt: number; readonly mcpSignature?: string;
 }
+const isHeliumModelId = (id: unknown): boolean =>
+  typeof id === "string" && /^(?:[a-z0-9._-]+\/)?gemini[-_]?helium(?:$|[^a-z0-9])/i.test(id.trim());
 const computeMcpServersSignature = (servers: readonly AcpMcpServer[]) => createHash("sha256").update(JSON.stringify(servers)).digest("hex");
 function snapshotAcpPermissionRequest(value: unknown): AcpPermissionRequestParams | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -2873,6 +2875,14 @@ export class AgySessionBridge {
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Refused auxiliary request (${kind || "unspecified"}): agy-client runs primary user prompts only.`) };
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "").trim();
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
+        // Discovery and manual selection are not execution acceptance.
+        // Keep this explicit pre-spawn HOLD until Helium's product route and credential boundary are accepted.
+        if (isHeliumModelId(modelID)) {
+          const prevCtx = bridge.sessions.get(sessionID)?.lastContextUsed;
+          const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
+          if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply, prevCtx) };
+          return { stream: bridge.immediateErrorStream(new Error("Helium execution is not accepted in this release candidate (HOLD)."), "model_not_accepted", prevCtx) };
+        }
 
         const turnContext = readAcpTurnContext(options?.providerOptions), entrySess = bridge.sessions.get(sessionID);
         const storedCtx: AcpTurnContext = {
@@ -2925,6 +2935,9 @@ export class AgySessionBridge {
         try { target = resolveAcpModelTarget(bridge.catalog, modelID, variant); }
         catch (error) {
           return { stream: bridge.immediateErrorStream(error instanceof Error ? error : new Error(String(error)), "error", prevCtx) };
+        }
+        if (isHeliumModelId(target.acpModelId) || isHeliumModelId(target.baseModelId)) {
+          return { stream: bridge.immediateErrorStream(new Error("Helium execution is not accepted in this release candidate (HOLD)."), "model_not_accepted", prevCtx) };
         }
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
           return { stream: bridge.immediateStream("orchestrator_model_disallowed", `The "orchestrator" agent cannot run on Antigravity Orchestrator models (${modelID}) because OpenCode subagents are disabled on those models. Switch to a standard Antigravity model such as gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, prevCtx) };

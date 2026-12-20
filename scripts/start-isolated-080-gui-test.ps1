@@ -37,6 +37,11 @@ if ($SyntheticAcp -and -not (Test-Path $syntheticServer)) {
 $configPath = Join-Path $ProfileRoot "config\opencode\opencode.json"
 $configObj = [ordered]@{
   '$schema' = "https://opencode.ai/config.json"
+  permissions = @(
+    [ordered]@{ action = "edit"; resource = "*"; effect = "ask" }
+    [ordered]@{ action = "edit"; resource = "*blocked_write.txt*"; effect = "ask" }
+    [ordered]@{ action = "edit"; resource = "blocked_write.txt"; effect = "ask" }
+  )
   plugins = @(
     [ordered]@{
       package = $pluginUrl

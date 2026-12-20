@@ -196,12 +196,14 @@ export default Plugin.define({
       const cRec = coreCfg as Record<string, unknown>;
       const pythonExecutable = typeof cRec.pythonExecutable === "string" ? cRec.pythonExecutable.trim() : "";
       const coreRoot = typeof cRec.coreRoot === "string" ? cRec.coreRoot.trim() : "";
+      const dbPath = typeof cRec.dbPath === "string" && cRec.dbPath.trim() ? cRec.dbPath.trim() : undefined;
+      const authToken = typeof cRec.authToken === "string" && cRec.authToken.trim() ? cRec.authToken.trim() : undefined;
       const timeoutMs = typeof cRec.timeoutMs === "number" ? cRec.timeoutMs : undefined;
       try {
-        coreClient = new CoreIpcClient({ pythonExecutable, coreRoot, timeoutMs });
+        coreClient = new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, timeoutMs });
         const hs = await coreClient.connect();
         coreDelegationPort = createCoreIpcDelegationPort(coreClient);
-        recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.routerSchemaVersion}` });
+        recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });
         const telemetryEvt = createTelemetryEvent({
           eventId: `core_hs_${Date.now()}`,
           timestampIso: new Date().toISOString(),
@@ -209,16 +211,17 @@ export default Plugin.define({
           subsystem: "core_ipc",
           severity: "info",
           code: "handshake_ok",
-          message: `Connected to CORE ${hs.routerSchemaVersion}`,
+          message: `Connected to CORE ${hs.serverVersion} (${hs.protocolVersion})`,
           provenance: {
             sourceSystem: "opencode-windows",
-            sourceRef: `core:${hs.routerSchemaVersion}`,
+            sourceRef: `core:${hs.serverVersion}`,
             recordedAtIso: new Date().toISOString(),
           },
         });
-        if (hs.capabilities.incident) {
-          void coreClient.call("incident.report", { event: telemetryEvt }).catch(() => {});
+        if (hs.capabilities.includes("system.health")) {
+          void coreClient.call("system.health", {}).catch(() => {});
         }
+        void telemetryEvt;
         void buildRouterUiSnapshot({ registry: [] as readonly RouterModelRegistryEntry[] });
       } catch (err) {
         const fault = classifyFault(err);

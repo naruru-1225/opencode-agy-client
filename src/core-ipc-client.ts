@@ -4,48 +4,88 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 /**
- * Formal versioned stdio IPC client connecting Windows OpenCode to CORE
- * (`scripts/core-ipc-bridge.py` importing CORE's real `core_router`,
- * `core_memory`, `core_delegation`, and `core_incident` packages).
+ * Formal Windows OpenCode client for the CORE service IPC contract
+ * (`core.ipc/v1.0`, launched via `python -m core_service`).
+ *
+ * Replaces the provisional `scripts/core-ipc-bridge.py` shim used against
+ * CORE `aa6069f`. Zero CORE business logic is duplicated here.
  *
  * Security invariants:
- * - Strict protocol version handshake (`core.ipc.v1`).
- * - Bounded frame size (`128 KiB`), per-request timeout, AbortSignal cancel.
- * - Fail-closed on disconnect, malformed response, or version mismatch.
- * - Never returns fake Router decisions when CORE is disconnected.
+ * - Strict `core.ipc/v1.0` protocol version handshake.
+ * - Bounded frame size (1 MiB, matching CORE DEFAULT_MAX_REQUEST_BYTES),
+ *   per-request timeout, and AbortSignal cancellation.
+ * - Fail-closed on disconnect, malformed JSON, or version mismatch.
+ * - Router responses never grant execution authority (`authorizesExecution: false`).
+ * - Cross-machine Tailscale/network connections MUST terminate at an
+ *   authenticated proxy and supply per-request bearer/authToken credentials.
  */
 
-export const CORE_IPC_PROTOCOL_VERSION = "core.ipc.v1" as const;
-export const CORE_IPC_MAX_FRAME_BYTES = 128 * 1024;
+export const CORE_IPC_PROTOCOL_VERSION = "core.ipc/v1.0" as const;
+export const CORE_IPC_MAX_FRAME_BYTES = 1024 * 1024;
 export const DEFAULT_CORE_IPC_TIMEOUT_MS = 10_000;
+
+export type CoreServiceMode = "restricted" | "development" | "staging" | "production";
+
+export interface CoreIpcRequest {
+  readonly protocolVersion: string;
+  readonly requestId: string;
+  readonly taskId?: string | null;
+  readonly clientId: string;
+  readonly operation: string;
+  readonly payload: Record<string, unknown>;
+  readonly deadline?: string | null;
+  readonly idempotencyKey?: string | null;
+  readonly authToken?: string | null;
+  readonly cancelled?: boolean;
+}
+
+export interface CoreIpcErrorPayload {
+  readonly code: string;
+  readonly message: string;
+  readonly retryable: boolean;
+  readonly details: Record<string, unknown>;
+}
+
+export interface CoreIpcResponse<T = Record<string, unknown>> {
+  readonly protocolVersion: string;
+  readonly serverVersion: string;
+  readonly requestId: string;
+  readonly taskId: string | null;
+  readonly operation: string;
+  readonly ok: boolean;
+  readonly result: T | null;
+  readonly error: CoreIpcErrorPayload | null;
+  readonly compatibility: Record<string, unknown>;
+  readonly respondedAt: string;
+  readonly deduplicated: boolean;
+}
+
+export interface CoreHandshakeResult {
+  readonly accepted: boolean;
+  readonly clientId: string;
+  readonly protocolVersion: string;
+  readonly minCompatibleProtocolVersion: string;
+  readonly serverVersion: string;
+  readonly mode: string;
+  readonly capabilities: readonly string[];
+  readonly authorizesExecution: false;
+}
 
 export interface CoreIpcClientOptions {
   readonly pythonExecutable: string;
   readonly coreRoot: string;
-  readonly bridgeScriptPath?: string;
   readonly clientId?: string;
+  readonly mode?: CoreServiceMode;
+  readonly dbPath?: string;
+  readonly authToken?: string;
   readonly timeoutMs?: number;
-}
-
-export interface CoreHandshakeResult {
-  readonly protocolVersion: typeof CORE_IPC_PROTOCOL_VERSION;
-  readonly routerSchemaVersion: string;
-  readonly routerEngineVersion: string;
-  readonly clientId: string;
-  readonly serverId: string;
-  readonly authorizesExecution: false;
-  readonly capabilities: {
-    readonly router: boolean;
-    readonly memory: boolean;
-    readonly delegation: boolean;
-    readonly incident: boolean;
-  };
 }
 
 export class CoreIpcError extends Error {
   constructor(
     public readonly code: string,
     message: string,
+    public readonly retryable = false,
   ) {
     super(message);
     this.name = "CoreIpcError";
@@ -53,9 +93,36 @@ export class CoreIpcError extends Error {
 }
 
 interface PendingRequest {
-  readonly resolve: (value: unknown) => void;
+  readonly resolve: (value: CoreIpcResponse<unknown>) => void;
   readonly reject: (err: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Authenticated loopback HTTP helper matching CORE `clients/ts/coreIpcClient.ts`.
+ */
+export async function callCoreHttp<T = Record<string, unknown>>(
+  endpointUrl: string,
+  req: Omit<CoreIpcRequest, "protocolVersion">,
+  options?: { readonly bearerToken?: string; readonly timeoutMs?: number },
+): Promise<CoreIpcResponse<T>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? DEFAULT_CORE_IPC_TIMEOUT_MS);
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (options?.bearerToken) {
+      headers.Authorization = `Bearer ${options.bearerToken}`;
+    }
+    const resp = await fetch(endpointUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ protocolVersion: CORE_IPC_PROTOCOL_VERSION, ...req }),
+      signal: controller.signal,
+    });
+    return (await resp.json()) as CoreIpcResponse<T>;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export class CoreIpcClient {
@@ -65,8 +132,10 @@ export class CoreIpcClient {
   private handshakeResult?: CoreHandshakeResult;
   private readonly pythonExecutable: string;
   private readonly coreRoot: string;
-  private readonly bridgeScriptPath: string;
   private readonly clientId: string;
+  private readonly mode: CoreServiceMode;
+  private readonly dbPath: string;
+  private readonly authToken?: string;
   private readonly timeoutMs: number;
   private closed = false;
 
@@ -79,10 +148,10 @@ export class CoreIpcClient {
     }
     this.pythonExecutable = options.pythonExecutable.trim();
     this.coreRoot = path.resolve(options.coreRoot);
-    this.bridgeScriptPath = path.resolve(
-      options.bridgeScriptPath ?? path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "scripts", "core-ipc-bridge.py"),
-    );
     this.clientId = options.clientId?.trim() || "windows_opencode";
+    this.mode = options.mode ?? "restricted";
+    this.dbPath = options.dbPath ?? ":memory:";
+    this.authToken = options.authToken;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CORE_IPC_TIMEOUT_MS;
   }
 
@@ -96,28 +165,32 @@ export class CoreIpcClient {
 
   async connect(): Promise<CoreHandshakeResult> {
     if (this.isConnected && this.handshakeResult) return this.handshakeResult;
-    if (!existsSync(this.bridgeScriptPath)) {
-      throw new CoreIpcError("BRIDGE_MISSING", `CORE IPC bridge script not found: ${this.bridgeScriptPath}`);
-    }
-    if (!existsSync(path.join(this.coreRoot, "core_router"))) {
-      throw new CoreIpcError("CORE_ROOT_INVALID", `core_router not found under ${this.coreRoot}`);
+    if (!existsSync(path.join(this.coreRoot, "core_service"))) {
+      throw new CoreIpcError("CORE_ROOT_INVALID", `core_service not found under ${this.coreRoot}`);
     }
     this.closed = false;
     this.buffer = "";
-    const child = spawn(
-      this.pythonExecutable,
-      [this.bridgeScriptPath, "--core-root", this.coreRoot],
-      {
-        cwd: this.coreRoot,
-        env: {
-          ...process.env,
-          PYTHONDONTWRITEBYTECODE: "1",
-          PYTHONUTF8: "1",
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
+    const args = [
+      "-m",
+      "core_service",
+      "--mode",
+      this.mode,
+      "--transport",
+      "stdio",
+      "--db-path",
+      this.dbPath,
+    ];
+    const child = spawn(this.pythonExecutable, args, {
+      cwd: this.coreRoot,
+      env: {
+        ...process.env,
+        PYTHONPATH: this.coreRoot,
+        PYTHONDONTWRITEBYTECODE: "1",
+        PYTHONUTF8: "1",
       },
-    );
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
     this.proc = child;
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -126,7 +199,7 @@ export class CoreIpcClient {
     });
     child.on("close", (code) => {
       if (this.proc !== child) return;
-      const err = new CoreIpcError("DISCONNECTED", `CORE IPC process exited with code ${code ?? "null"}`);
+      const err = new CoreIpcError("DISCONNECTED", `CORE service exited with code ${code ?? "null"}`);
       this.handshakeResult = undefined;
       this.proc = undefined;
       this.failAllPending(err);
@@ -138,76 +211,108 @@ export class CoreIpcClient {
       this.failAllPending(new CoreIpcError("SPAWN_ERROR", err.message));
     });
 
-    const hs = (await this.callRaw("handshake", { clientId: this.clientId })) as CoreHandshakeResult;
+    const resp = await this.sendEnvelope<CoreHandshakeResult>("system.handshake", {});
     if (
-      !hs ||
-      hs.protocolVersion !== CORE_IPC_PROTOCOL_VERSION ||
-      hs.authorizesExecution !== false
+      !resp.ok ||
+      !resp.result ||
+      resp.result.accepted !== true ||
+      resp.result.protocolVersion !== CORE_IPC_PROTOCOL_VERSION ||
+      resp.result.authorizesExecution !== false
     ) {
       await this.close();
-      throw new CoreIpcError("VERSION_MISMATCH", "CORE handshake failed version/safety validation");
+      throw new CoreIpcError(
+        resp.error?.code ?? "PROTOCOL_INCOMPATIBLE",
+        resp.error?.message ?? "CORE handshake failed version/safety validation",
+      );
     }
-    this.handshakeResult = Object.freeze(hs);
+    this.handshakeResult = Object.freeze(resp.result);
     return this.handshakeResult;
   }
 
-  async call<T = unknown>(
-    method: string,
-    params: Record<string, unknown> = {},
-    abortSignal?: AbortSignal,
+  async call<T = Record<string, unknown>>(
+    operation: string,
+    payload: Record<string, unknown> = {},
+    options?: {
+      readonly taskId?: string | null;
+      readonly idempotencyKey?: string | null;
+      readonly deadline?: string | null;
+      readonly abortSignal?: AbortSignal;
+    },
   ): Promise<T> {
     if (!this.isConnected) {
       throw new CoreIpcError("NOT_CONNECTED", "CORE IPC client is not connected");
     }
-    return (await this.callRaw(method, params, abortSignal)) as T;
+    const resp = await this.sendEnvelope<T>(operation, payload, options);
+    if (!resp.ok) {
+      throw new CoreIpcError(
+        resp.error?.code ?? "REMOTE_ERROR",
+        resp.error?.message ?? "CORE service returned error",
+        Boolean(resp.error?.retryable),
+      );
+    }
+    return (resp.result ?? {}) as T;
   }
 
-  async callRaw(
-    method: string,
-    params: Record<string, unknown> = {},
-    abortSignal?: AbortSignal,
-    protocolVersionOverride?: string,
-  ): Promise<unknown> {
+  async sendEnvelope<T = Record<string, unknown>>(
+    operation: string,
+    payload: Record<string, unknown> = {},
+    options?: {
+      readonly taskId?: string | null;
+      readonly idempotencyKey?: string | null;
+      readonly deadline?: string | null;
+      readonly cancelled?: boolean;
+      readonly abortSignal?: AbortSignal;
+      readonly protocolVersionOverride?: string;
+    },
+  ): Promise<CoreIpcResponse<T>> {
     const proc = this.proc;
     if (!proc || proc.killed) {
-      throw new CoreIpcError("NOT_CONNECTED", "CORE IPC process is not running");
+      throw new CoreIpcError("NOT_CONNECTED", "CORE service process is not running");
     }
-    if (abortSignal?.aborted) {
+    if (options?.abortSignal?.aborted) {
       throw new CoreIpcError("CANCELLED", "CORE IPC request cancelled before send");
     }
-    const id = randomUUID();
-    const line = JSON.stringify({
-      protocolVersion: protocolVersionOverride ?? CORE_IPC_PROTOCOL_VERSION,
-      id,
-      method,
-      params,
-    });
-    const encoded = Buffer.from(`${line}\n`, "utf8");
+    const requestId = randomUUID();
+    const envObj: CoreIpcRequest = {
+      protocolVersion: options?.protocolVersionOverride ?? CORE_IPC_PROTOCOL_VERSION,
+      requestId,
+      taskId: options?.taskId ?? null,
+      clientId: this.clientId,
+      operation,
+      payload,
+      ...(options?.deadline !== undefined ? { deadline: options.deadline } : {}),
+      ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+      ...(this.authToken ? { authToken: this.authToken } : {}),
+      ...(options?.cancelled ? { cancelled: true } : {}),
+    };
+    const encoded = Buffer.from(`${JSON.stringify(envObj)}\n`, "utf8");
     if (encoded.length > CORE_IPC_MAX_FRAME_BYTES) {
-      throw new CoreIpcError("FRAME_TOO_LARGE", "CORE IPC request exceeded max frame size");
+      throw new CoreIpcError("PAYLOAD_TOO_LARGE", "CORE IPC request exceeded 1 MiB limit");
     }
 
     return new Promise((resolve, reject) => {
-      const cleanupAbort = () => abortSignal?.removeEventListener("abort", onAbort);
+      const cleanupAbort = () => options?.abortSignal?.removeEventListener("abort", onAbort);
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        this.pending.delete(requestId);
         cleanupAbort();
-        reject(new CoreIpcError("TIMEOUT", `CORE IPC call timed out: ${method}`));
+        reject(new CoreIpcError("TIMEOUT", `CORE IPC call timed out: ${operation}`, true));
       }, this.timeoutMs);
 
       const onAbort = () => {
-        this.pending.delete(id);
+        this.pending.delete(requestId);
         clearTimeout(timer);
-        reject(new CoreIpcError("CANCELLED", `CORE IPC call cancelled: ${method}`));
+        reject(new CoreIpcError("CANCELLED", `CORE IPC call cancelled: ${operation}`));
       };
 
-      if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+      if (options?.abortSignal) {
+        options.abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
 
-      this.pending.set(id, {
+      this.pending.set(requestId, {
         resolve: (value) => {
           clearTimeout(timer);
           cleanupAbort();
-          resolve(value);
+          resolve(value as CoreIpcResponse<T>);
         },
         reject: (err) => {
           clearTimeout(timer);
@@ -219,9 +324,9 @@ export class CoreIpcClient {
 
       proc.stdin.write(encoded, (err) => {
         if (err) {
-          const p = this.pending.get(id);
+          const p = this.pending.get(requestId);
           if (p) {
-            this.pending.delete(id);
+            this.pending.delete(requestId);
             p.reject(new CoreIpcError("WRITE_FAILED", err.message));
           }
         }
@@ -237,35 +342,23 @@ export class CoreIpcClient {
       const line = this.buffer.slice(0, idx).trim();
       this.buffer = this.buffer.slice(idx + 1);
       if (!line) continue;
-      let parsed: Record<string, unknown>;
+      let parsed: CoreIpcResponse<unknown>;
       try {
-        parsed = JSON.parse(line) as Record<string, unknown>;
+        parsed = JSON.parse(line) as CoreIpcResponse<unknown>;
       } catch {
-        this.failAllPending(new CoreIpcError("MALFORMED_RESPONSE", "Invalid JSON from CORE IPC"));
+        this.failAllPending(new CoreIpcError("MALFORMED_RESPONSE", "Invalid JSON from CORE service"));
         return;
       }
-      const id = typeof parsed.id === "string" ? parsed.id : undefined;
+      const id = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
       if (!id) continue;
       const entry = this.pending.get(id);
       if (!entry) continue;
       this.pending.delete(id);
       if (parsed.protocolVersion !== CORE_IPC_PROTOCOL_VERSION) {
-        entry.reject(new CoreIpcError("VERSION_MISMATCH", "Response protocolVersion mismatch"));
+        entry.reject(new CoreIpcError("PROTOCOL_INCOMPATIBLE", "Response protocolVersion mismatch"));
         continue;
       }
-      if (parsed.ok === true) {
-        entry.resolve(parsed.result);
-      } else {
-        const errObj = (parsed.error && typeof parsed.error === "object")
-          ? (parsed.error as Record<string, unknown>)
-          : {};
-        entry.reject(
-          new CoreIpcError(
-            String(errObj.code ?? "REMOTE_ERROR"),
-            String(errObj.message ?? "CORE IPC returned error"),
-          ),
-        );
-      }
+      entry.resolve(parsed);
     }
   }
 
@@ -284,6 +377,13 @@ export class CoreIpcClient {
     this.proc = undefined;
     this.failAllPending(new CoreIpcError("CLOSED", "CORE IPC client closed"));
     if (proc && !proc.killed) {
+      const exited = new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 2_000);
+        proc.once("close", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
       try {
         proc.stdin.end();
       } catch {
@@ -294,6 +394,7 @@ export class CoreIpcClient {
       } catch {
         // ignore
       }
+      await exited;
     }
   }
 }

@@ -8,6 +8,12 @@ import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } from "./guardian-runtime.js";
+import { CoreIpcClient } from "./core-ipc-client.js";
+import { createCoreIpcDelegationPort } from "./delegation-client.js";
+import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
+import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
+import { aggregateSystemHealth, classifyFault, type SubsystemHealthSnapshot, type SubsystemId } from "./runtime-health.js";
+import { createTelemetryEvent } from "./core-shared-port.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
@@ -170,6 +176,59 @@ export default Plugin.define({
     bridgeRef = bridge;
     if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
     for (const w of legacyWarnings) bridge.addStartupWarning("quota bridge", w);
+    // Live runtime health, quota trends, Router UI snapshot, and optional CORE IPC client.
+    const quotaTrends = new QuotaTrendRecorder();
+    const healthSnapshots = new Map<SubsystemId, SubsystemHealthSnapshot>([
+      ["opencode_backend", { id: "opencode_backend", state: "healthy", checkedAtMs: Date.now() }],
+      ["quota_bridge", { id: "quota_bridge", state: "unknown", checkedAtMs: Date.now() }],
+      ["guardian_adapter", { id: "guardian_adapter", state: "unknown", checkedAtMs: Date.now() }],
+    ]);
+    let coreClient: CoreIpcClient | undefined;
+    let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
+    const recordHealth = (snap: SubsystemHealthSnapshot) => {
+      healthSnapshots.set(snap.id, snap);
+      return aggregateSystemHealth([...healthSnapshots.values()]);
+    };
+    const coreCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
+      ? (rawOpts as Record<string, unknown>).core
+      : undefined;
+    if (coreCfg && typeof coreCfg === "object" && !Array.isArray(coreCfg) && (coreCfg as Record<string, unknown>).enabled === true) {
+      const cRec = coreCfg as Record<string, unknown>;
+      const pythonExecutable = typeof cRec.pythonExecutable === "string" ? cRec.pythonExecutable.trim() : "";
+      const coreRoot = typeof cRec.coreRoot === "string" ? cRec.coreRoot.trim() : "";
+      const timeoutMs = typeof cRec.timeoutMs === "number" ? cRec.timeoutMs : undefined;
+      try {
+        coreClient = new CoreIpcClient({ pythonExecutable, coreRoot, timeoutMs });
+        const hs = await coreClient.connect();
+        coreDelegationPort = createCoreIpcDelegationPort(coreClient);
+        recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.routerSchemaVersion}` });
+        const telemetryEvt = createTelemetryEvent({
+          eventId: `core_hs_${Date.now()}`,
+          timestampIso: new Date().toISOString(),
+          host: process.env.COMPUTERNAME ?? "windows-host",
+          subsystem: "core_ipc",
+          severity: "info",
+          code: "handshake_ok",
+          message: `Connected to CORE ${hs.routerSchemaVersion}`,
+          provenance: {
+            sourceSystem: "opencode-windows",
+            sourceRef: `core:${hs.routerSchemaVersion}`,
+            recordedAtIso: new Date().toISOString(),
+          },
+        });
+        if (hs.capabilities.incident) {
+          void coreClient.call("incident.report", { event: telemetryEvt }).catch(() => {});
+        }
+        void buildRouterUiSnapshot({ registry: [] as readonly RouterModelRegistryEntry[] });
+      } catch (err) {
+        const fault = classifyFault(err);
+        bridge.addStartupWarning("core", `CORE IPC connection failed (${fault}): ${errStr(err)}`);
+        recordHealth({ id: "antigravity_acp", state: "degraded", checkedAtMs: Date.now(), fault, detail: errStr(err) });
+        coreClient = undefined;
+        coreDelegationPort = undefined;
+      }
+    }
+    void coreDelegationPort;
     // Opt-in formal CORE Guardian integration (disabled by default in production).
     const guardianCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
       ? (rawOpts as Record<string, unknown>).guardian
@@ -184,8 +243,10 @@ export default Plugin.define({
         : { ok: false as const, reasonCode: "capabilities_probe_failed" as const, detail: "guardian.pythonExecutable is required" };
       if ("reasonCode" in guardianSession) {
         bridge.addStartupWarning("guardian", `Guardian verification failed (fail-closed): ${guardianSession.reasonCode}`);
+        recordHealth({ id: "guardian_adapter", state: "unhealthy", checkedAtMs: Date.now(), fault: "integrity_failure", detail: guardianSession.reasonCode });
         bridge.guardianReviewHook = async () => ({ decision: "deny", reasonCode: "binding_unavailable" });
       } else {
+        recordHealth({ id: "guardian_adapter", state: "healthy", checkedAtMs: Date.now(), detail: `v${guardianSession.active.version}` });
         bridge.guardianReviewHook = async (req) => {
           const contextDigest = createHash("sha256")
             .update(`opencode-agy-client:${req.sessionID}:${req.policyRevision}:${req.requestDigest}`)
@@ -254,10 +315,31 @@ export default Plugin.define({
           getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
           onQuotaFetched: ({ entries, text, updatedAt }, auth) => {
             if (auth?.revision !== undefined && auth.revision !== bridge.getQuotaAuthRevision()) return;
+            for (const entry of entries) {
+              const bucket = {
+                providerID: ACP_PROVIDER_ID,
+                bucketId: entry.name,
+                sharedModels: [entry.name],
+                percentRemaining: entry.percentRemaining,
+                updatedAtMs: updatedAt,
+                resetTimeIso: entry.resetTimeIso,
+              };
+              quotaTrends.record(bucket);
+              evaluateQuotaBucket(bucket, { nowMs: updatedAt });
+            }
+            recordHealth({ id: "quota_bridge", state: "healthy", checkedAtMs: updatedAt });
             return emitQuotaUpdated(entries, text, updatedAt, auth?.revision);
           },
           onQuotaError: (err, auth) => {
             if (auth?.revision !== undefined && auth.revision !== bridge.getQuotaAuthRevision()) return;
+            const kind = classifyQuotaError(err);
+            recordHealth({
+              id: "quota_bridge",
+              state: "degraded",
+              checkedAtMs: Date.now(),
+              fault: kind === "auth_error" ? "auth_failure" : kind === "quota_exhausted" ? "quota_exhausted" : "unknown_fault",
+              detail: kind,
+            });
             bridge.recordUsageFailure(err, { authMethod: auth?.authMethod, apiKey: auth?.apiKey, identity: auth?.identity });
           },
           port: desiredPort, token: desiredTok,
@@ -542,6 +624,7 @@ export default Plugin.define({
         await bridge.disposeAll({ allowHandover });
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
         await quotaBridgeHandle?.close().catch(() => {});
+        await coreClient?.close().catch(() => {});
       })();
       return disposePromise;
     };

@@ -12,6 +12,7 @@ import {
 import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
+import type { CombinedReviewDecision } from "./guardian-runtime.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
@@ -663,6 +664,16 @@ export class AgySessionBridge {
   private pendingCommandReplies = new Map<string, { readonly commandText: string; readonly reply: string }>();
   private readonly recentAutoTitles = new Map<string, number>();
   private readonly recentUserRenames = new Map<string, string>();
+  /** Optional formal CORE Guardian combined review hook (disabled by default until activation). */
+  public guardianReviewHook?: (req: {
+    readonly sessionID: string;
+    readonly toolCallId?: string;
+    readonly toolName: string;
+    readonly action: string;
+    readonly resources: readonly string[];
+    readonly requestDigest: string;
+    readonly policyRevision: number;
+  }) => Promise<CombinedReviewDecision>;
   private pendingForms = new Map<string, { readonly sessionID: string; readonly formID: string; readonly resolveAccept: (raw: Record<string, unknown>) => void; readonly resolveCancel: () => void; readonly cleanup: () => void }>();
   private codeModeWarning?: string;
   private skillBridgeWarning?: string;
@@ -1781,13 +1792,36 @@ export class AgySessionBridge {
         });
       });
       assertP.then(
-        () => {
-          if (isApprovalCurrent()) {
-            if (toolCallId) (s.allowedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
-            finish({ outcome: "selected", optionId: allowOpt.optionId });
-          } else {
-            finish({ outcome: "cancelled" });
+        async () => {
+          if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
+          if (this.guardianReviewHook) {
+            let verdict: CombinedReviewDecision;
+            try {
+              verdict = await this.guardianReviewHook({
+                sessionID: s.sessionID,
+                toolCallId,
+                toolName: effectiveName,
+                action: mappedAction,
+                resources: assertionResources,
+                requestDigest,
+                policyRevision,
+              });
+            } catch {
+              finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
+              return;
+            }
+            if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
+            if (verdict.decision !== "allow") {
+              if (s.activeTurn) {
+                (s.deniedPermissionFingerprintsInUserTurn ??= new Set()).add(denialFingerprint);
+                if (toolCallId) (s.deniedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
+              }
+              finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
+              return;
+            }
           }
+          if (toolCallId) (s.allowedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
+          finish({ outcome: "selected", optionId: allowOpt.optionId });
         },
         (err: unknown) => {
           if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }

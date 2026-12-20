@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -57,6 +58,9 @@ export type GuardianStoreFailureReason =
   | "manifest_file_missing"
   | "manifest_file_hash_mismatch"
   | "unexpected_package_file"
+  | "signed_tag_repo_missing"
+  | "signed_tag_mismatch"
+  | "signed_tag_verification_failed"
   | "capabilities_probe_failed";
 
 export interface ActiveGuardianRecord {
@@ -146,9 +150,12 @@ function fail(
 export function resolveActiveGuardianAdapter(options: {
   readonly storeDir?: string;
   readonly nowMs?: number;
+  /** Enforce cryptographic Git SSH signed-tag verification against trusted-signers.json. Defaults to true. */
+  readonly requireSignedTag?: boolean;
 } = {}): ResolveActiveGuardianResult {
   const storeDir = path.resolve(options.storeDir ?? defaultGuardianStoreDir());
   const nowMs = options.nowMs ?? Date.now();
+  const requireSignedTag = options.requireSignedTag ?? true;
 
   // 1. Validate active.json
   const activePath = path.join(storeDir, "active.json");
@@ -230,6 +237,74 @@ export function resolveActiveGuardianAdapter(options: {
   }
   if (nowMs < validAfterMs) return fail("signer_not_yet_valid", "Signer is not yet valid");
   if (nowMs > validBeforeMs) return fail("signer_expired", "Signer validity window expired");
+
+  // 3b. Cryptographically verify the signed Git tag in repository.git against the
+  //     trusted signer's public key (never trust self-consistent JSON hashes alone).
+  if (requireSignedTag) {
+    const repoGit = path.join(storeDir, "repository.git");
+    if (!existsSync(repoGit)) {
+      return fail("signed_tag_repo_missing", `Missing signed-tag repository at ${repoGit}`);
+    }
+    const pubKey = typeof signer.publicKey === "string" ? signer.publicKey.trim() : "";
+    const principal = typeof signer.principal === "string" ? signer.principal.trim() : "";
+    if (!pubKey || !principal) {
+      return fail("trusted_signers_invalid", "Trusted signer missing publicKey or principal");
+    }
+    let tmpDir: string | undefined;
+    try {
+      const actualTagObj = execFileSync(
+        "git",
+        [`--git-dir=${repoGit}`, "rev-parse", `refs/tags/${active.tag}`],
+        { encoding: "utf8", windowsHide: true },
+      ).trim();
+      if (actualTagObj !== active.tagObject) {
+        return fail("signed_tag_mismatch", `Tag object mismatch: expected ${active.tagObject}, got ${actualTagObj}`);
+      }
+      const actualCommit = execFileSync(
+        "git",
+        [`--git-dir=${repoGit}`, "rev-parse", `refs/tags/${active.tag}^{commit}`],
+        { encoding: "utf8", windowsHide: true },
+      ).trim();
+      if (actualCommit !== active.commit) {
+        return fail("signed_tag_mismatch", `Tag commit mismatch: expected ${active.commit}, got ${actualCommit}`);
+      }
+      tmpDir = mkdtempSync(path.join(os.tmpdir(), "agy-guardian-verify-"));
+      const allowedPath = path.join(tmpDir, "allowed_signers");
+      writeFileSync(allowedPath, `${principal} namespaces="git" ${pubKey}\n`, "utf8");
+      execFileSync(
+        "git",
+        [
+          `--git-dir=${repoGit}`,
+          "-c",
+          "gpg.format=ssh",
+          "-c",
+          `gpg.ssh.allowedSignersFile=${allowedPath}`,
+          "verify-tag",
+          `refs/tags/${active.tag}`,
+        ],
+        { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const committedManifest = execFileSync(
+        "git",
+        [`--git-dir=${repoGit}`, "show", `${active.commit}:core_guardian/release-manifest.json`],
+        { windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      );
+      const committedManifestSha = sha256Bytes(committedManifest);
+      if (committedManifestSha !== active.manifestSha256) {
+        return fail(
+          "manifest_hash_mismatch",
+          `Committed manifest SHA mismatch: expected ${active.manifestSha256}, got ${committedManifestSha}`,
+        );
+      }
+    } catch (err) {
+      return fail(
+        "signed_tag_verification_failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
 
   // 4. Validate release-manifest.json hash and schema
   const manifestPath = path.join(active.packagePath, "release-manifest.json");
@@ -397,6 +472,7 @@ export async function createVerifiedActiveGuardianSession(options: {
   readonly storeDir?: string;
   readonly pythonExecutable: string;
   readonly nowMs?: number;
+  readonly requireSignedTag?: boolean;
   readonly timeoutMs?: number;
   readonly abortSignal?: AbortSignal;
 }): Promise<
@@ -416,6 +492,7 @@ export async function createVerifiedActiveGuardianSession(options: {
   const resolved = resolveActiveGuardianAdapter({
     storeDir: options.storeDir,
     nowMs: options.nowMs,
+    requireSignedTag: options.requireSignedTag,
   });
   if ("reasonCode" in resolved) return fail(resolved.reasonCode, resolved.detail);
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import type { AcpDiscoveredModel } from "./acp-client.js";
@@ -6,6 +7,7 @@ import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, scrubSecrets } from "./
 import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
+import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } from "./guardian-runtime.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
@@ -168,6 +170,48 @@ export default Plugin.define({
     bridgeRef = bridge;
     if (legacyOptionsNotice) bridge.addStartupWarning("config", legacyOptionsNotice);
     for (const w of legacyWarnings) bridge.addStartupWarning("quota bridge", w);
+    // Opt-in formal CORE Guardian integration (disabled by default in production).
+    const guardianCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
+      ? (rawOpts as Record<string, unknown>).guardian
+      : undefined;
+    if (guardianCfg && typeof guardianCfg === "object" && !Array.isArray(guardianCfg) && (guardianCfg as Record<string, unknown>).enabled === true) {
+      const gRec = guardianCfg as Record<string, unknown>;
+      const pythonExecutable = typeof gRec.pythonExecutable === "string" ? gRec.pythonExecutable.trim() : "";
+      const storeDir = typeof gRec.storeDir === "string" && gRec.storeDir.trim() ? gRec.storeDir.trim() : undefined;
+      const guardianSession = pythonExecutable
+        ? await createVerifiedActiveGuardianSession({ pythonExecutable, storeDir, requireSignedTag: true })
+        : { ok: false as const, reasonCode: "capabilities_probe_failed" as const, detail: "guardian.pythonExecutable is required" };
+      if ("reasonCode" in guardianSession) {
+        bridge.addStartupWarning("guardian", `Guardian verification failed (fail-closed): ${guardianSession.reasonCode}`);
+        bridge.guardianReviewHook = async () => ({ decision: "deny", reasonCode: "binding_unavailable" });
+      } else {
+        bridge.guardianReviewHook = async (req) => {
+          const contextDigest = createHash("sha256")
+            .update(`opencode-agy-client:${req.sessionID}:${req.policyRevision}:${req.requestDigest}`)
+            .digest("hex");
+          const outcome = await guardianSession.reviewOperation({
+            guardianThreadId: req.sessionID,
+            toolCall: {
+              type: "function_call",
+              name: req.toolName,
+              call_id: req.toolCallId ?? `perm_${req.requestDigest.slice(0, 16)}`,
+              arguments: JSON.stringify({ action: req.action, resources: req.resources }),
+            },
+            targetRef: `opencode:${req.action}:${req.resources[0] ?? req.toolName}`.slice(0, 128),
+            targetRevision: `pol-${req.policyRevision}`,
+            policyVersion: `pol-${req.policyRevision}`,
+            contextDigest,
+          });
+          return evaluateCombinedOperationReview({
+            hostEffect: "allow", // ctx.permission.assert() already succeeded
+            antigravityReview: "unavailable",
+            guardianOutcome: outcome,
+            requiresHumanApproval: false,
+            humanApproved: true,
+          });
+        };
+      }
+    }
     await bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err)));
     await bridge.refreshCodeModeWebsearchState().catch(() => {});
 

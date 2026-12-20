@@ -92,11 +92,21 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
       rmSync(empty, { recursive: true, force: true });
     }
 
+    // Missing repository.git with default requireSignedTag=true must fail closed
+    const noRepo = cloneActiveStore();
+    try {
+      const res = resolveActiveGuardianAdapter({ storeDir: noRepo });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.reasonCode).toBe("signed_tag_repo_missing");
+    } finally {
+      rmSync(noRepo, { recursive: true, force: true });
+    }
+
     // Tampered file
     const tampered = cloneActiveStore();
     try {
       writeFileSync(path.join(tampered, "staged", "0.1.0", "core_guardian", "_version.py"), "# tampered\n");
-      const res = resolveActiveGuardianAdapter({ storeDir: tampered });
+      const res = resolveActiveGuardianAdapter({ storeDir: tampered, requireSignedTag: false });
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.reasonCode).toBe("manifest_file_hash_mismatch");
     } finally {
@@ -107,7 +117,7 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
     const extra = cloneActiveStore();
     try {
       writeFileSync(path.join(extra, "staged", "0.1.0", "injected.py"), "pass\n");
-      const res = resolveActiveGuardianAdapter({ storeDir: extra });
+      const res = resolveActiveGuardianAdapter({ storeDir: extra, requireSignedTag: false });
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.reasonCode).toBe("unexpected_package_file");
     } finally {
@@ -121,7 +131,7 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
       const trust = JSON.parse(readFileSync(trustPath, "utf8")) as { signers: Array<Record<string, unknown>> };
       trust.signers[0].state = "revoked";
       writeFileSync(trustPath, JSON.stringify(trust));
-      const res = resolveActiveGuardianAdapter({ storeDir: revoked });
+      const res = resolveActiveGuardianAdapter({ storeDir: revoked, requireSignedTag: false });
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.reasonCode).toBe("signer_not_active");
     } finally {
@@ -134,6 +144,7 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
       const res = resolveActiveGuardianAdapter({
         storeDir: expired,
         nowMs: Date.parse("2028-01-01T00:00:00Z"),
+        requireSignedTag: false,
       });
       expect(res.ok).toBe(false);
       if (!res.ok) expect(res.reasonCode).toBe("signer_expired");
@@ -223,7 +234,7 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
       }),
     ).toEqual({ decision: "deny", reasonCode: "no_formal_review_available" });
 
-    // Guardian timeout/unknown with no Antigravity review -> fail closed
+    // Guardian timeout/unknown with NO Antigravity review -> fail closed
     expect(
       evaluateCombinedOperationReview({
         hostEffect: "allow",
@@ -233,6 +244,17 @@ describe("CORE Guardian active runtime resolver and combined gate", () => {
         humanApproved: false,
       }),
     ).toEqual({ decision: "deny", reasonCode: "guardian_unknown" });
+
+    // Guardian timeout/unknown does NOT block when Antigravity standard review is confirmed allow
+    expect(
+      evaluateCombinedOperationReview({
+        hostEffect: "allow",
+        antigravityReview: "allow",
+        guardianOutcome: GUARDIAN_TIMEOUT,
+        requiresHumanApproval: false,
+        humanApproved: false,
+      }),
+    ).toEqual({ decision: "allow", reasonCode: "antigravity_review_passed" });
 
     // Either effective review route passes when host permits
     expect(

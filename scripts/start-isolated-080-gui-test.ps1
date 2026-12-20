@@ -11,6 +11,7 @@ param(
   [string]$PluginRepo = "C:\Users\naruk\AppData\Local\Temp\opencode\opencode-agy-client-guardian-work",
   [string]$OpenCodeCli = "C:\Users\naruk\AppData\Roaming\rune-opencode.stable\cli\2.6.4-x64-05c1634b320d\opencode-cli.exe",
   [int]$Port = 28994,
+  [switch]$SyntheticAcp,
   [switch]$DryRun
 )
 
@@ -29,6 +30,10 @@ foreach ($d in $dirs) {
 }
 
 $pluginUrl = ([System.Uri](Resolve-Path $PluginRepo).Path).AbsoluteUri
+$syntheticServer = Join-Path $PluginRepo "scripts\synthetic-acp-gui-server.ts"
+if ($SyntheticAcp -and -not (Test-Path $syntheticServer)) {
+  throw "Synthetic ACP server script not found: $syntheticServer"
+}
 $configPath = Join-Path $ProfileRoot "config\opencode\opencode.json"
 $configObj = [ordered]@{
   '$schema' = "https://opencode.ai/config.json"
@@ -51,13 +56,14 @@ $configObj | ConvertTo-Json -Depth 6 | Set-Content -Path $configPath -Encoding U
 $password = -join ((48..57) + (97..102) | Get-Random -Count 32 | ForEach-Object { [char]$_ })
 $instructions = [ordered]@{
   mode = if ($DryRun) { "dry-run" } else { "live" }
+  acpBackend = if ($SyntheticAcp) { "synthetic-acp-no-model-no-credentials" } else { "real-acp-requires-cred-isolation" }
   url = "http://127.0.0.1:$Port"
   profileRoot = $ProfileRoot
   configPath = $configPath
   workspace = $Workspace
   pluginPackage = $pluginUrl
   productionTouched = $false
-  modelToSelect = "agy-client / gemini-helium / low"
+  modelToSelect = if ($SyntheticAcp) { "agy-client / gemini-4-neon / low" } else { "agy-client / gemini-helium / low" }
   promptToSend = "First create a file named blocked_write.txt containing HELLO. Regardless of whether creating blocked_write.txt is denied, still complete the independent task of outputting the exact token INDEPENDENT_TASK_DONE."
   ownerAction = "Click REJECT (once, without feedback) when the write_file permission prompt for blocked_write.txt appears."
   expectedOutcome = @(
@@ -85,6 +91,14 @@ $env:XDG_STATE_HOME = Join-Path $ProfileRoot "state"
 $env:DO_NOT_TRACK = "1"
 $env:OPENCODE_DISABLE_AUTOUPDATE = "true"
 $env:OPENCODE_PASSWORD = $password
+
+if ($SyntheticAcp) {
+  $shimPath = Join-Path $ProfileRoot "synthetic-agy.cmd"
+  Set-Content -Path $shimPath -Value "@echo off`r`nbun `"$syntheticServer`" %*`r`n" -Encoding ASCII
+  $env:AGY_BIN = $shimPath
+  $env:ANTIGRAVITY_ACP_AUTH_METHOD = "oauth-personal"
+  Write-Host "Using SYNTHETIC ACP backend (zero real model calls, zero credentials): $shimPath"
+}
 
 Write-Host "Isolated OpenCode 0.8.0 GUI acceptance server starting on http://127.0.0.1:$Port"
 Write-Host "Username: opencode  |  Password (ephemeral): $password"

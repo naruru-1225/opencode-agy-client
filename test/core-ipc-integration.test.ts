@@ -29,7 +29,8 @@ describe("Official CORE service IPC integration (core.ipc/v1.0 @ 0caab0b)", () =
       const hs = await client.connect();
       expect(hs.accepted).toBe(true);
       expect(hs.protocolVersion).toBe("core.ipc/v1.0");
-      expect(hs.serverVersion).toBe("core.service/0.2.0-rc1");
+      expect(hs.minCompatibleProtocolVersion).toBe("core.ipc/v1.0");
+      expect(hs.serverVersion).toMatch(/^core\.service\/0\.2\.0-rc[1-9]\d*$/u);
       expect(hs.clientId).toBe("windows_opencode");
       expect(hs.authorizesExecution).toBe(false);
       expect(hs.capabilities).toContain("router.route");
@@ -101,8 +102,8 @@ describe("Official CORE service IPC integration (core.ipc/v1.0 @ 0caab0b)", () =
       const telemetry = await client.call<Record<string, unknown>>("telemetry.summary");
       expect(typeof telemetry).toBe("object");
 
-      // 9. Memory write (CORE 0caab0b default permitted_readers is ["core","mofuta_mac","opencode"];
-      //    verify write succeeds, windows_opencode reader gets ACL-hidden NOT_FOUND, and SQLite DB persists)
+      // 9. Memory write & get (RC-2 recognizes windows_opencode as opencode alias;
+      //    unauthorized rogue_client gets ACL-hidden NOT_FOUND)
       const memW = await client.call<{ ok: boolean; record_id?: string; record?: { record_id?: string; permitted_readers?: string[] } }>("memory.write", {
         canonical_key: "k-win-persist-1",
         content: "Windows OpenCode integration note",
@@ -112,13 +113,8 @@ describe("Official CORE service IPC integration (core.ipc/v1.0 @ 0caab0b)", () =
       expect(memW.ok).toBe(true);
       expect(recordId.length).toBeGreaterThan(0);
       expect(memW.record?.permitted_readers).toContain("opencode");
-      let aclCode = "";
-      try {
-        await client.call("memory.get", { record_id: recordId });
-      } catch (err) {
-        aclCode = err instanceof CoreIpcError ? err.code : String(err);
-      }
-      expect(aclCode).toBe("NOT_FOUND");
+      const memLive = await client.call<{ content: string }>("memory.get", { record_id: recordId });
+      expect(memLive.content).toBe("Windows OpenCode integration note");
 
       // 10. Incident report & monitor stats
       const inc = await client.call<Record<string, unknown>>("incident.report", {

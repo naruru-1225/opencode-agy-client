@@ -93,6 +93,11 @@ function startMockCoreServer(validToken: string) {
       ok({ delegationId: "del-http-1", status: "completed", summary: "ok", artifacts: [] });
       return;
     }
+    if (body.operation === "test.redirect") {
+      res.writeHead(307, { Location: "http://127.0.0.1:9/leak-target" });
+      res.end();
+      return;
+    }
     ok({});
   });
 
@@ -223,7 +228,16 @@ describe("CoreHttpClient remote HTTPS/tokenFile transport", () => {
       expect(toCode).toBe("TIMEOUT");
       mock.setDelay(0);
 
-      // 5. Recovery after transient failure
+      // 5. HTTP redirect must be rejected so Bearer token is never forwarded
+      let redirectCode = "";
+      try {
+        await client.call("test.redirect");
+      } catch (e) {
+        redirectCode = e instanceof CoreIpcError ? e.code : String(e);
+      }
+      expect(redirectCode).toBe("DISCONNECTED");
+
+      // 6. Recovery after transient failure
       const hsRec = await client.connect();
       expect(hsRec.accepted).toBe(true);
       await client.close();

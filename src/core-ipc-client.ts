@@ -117,6 +117,7 @@ export async function callCoreHttp<T = Record<string, unknown>>(
       method: "POST",
       headers,
       body: JSON.stringify({ protocolVersion: CORE_IPC_PROTOCOL_VERSION, ...req }),
+      redirect: "error",
       signal: controller.signal,
     });
     return (await resp.json()) as CoreIpcResponse<T>;

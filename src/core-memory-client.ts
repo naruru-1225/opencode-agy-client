@@ -1,0 +1,383 @@
+import { createHash } from "node:crypto";
+import type { CoreIpcClient } from "./core-ipc-client.js";
+
+/**
+ * Windows OpenCode client for CORE's official shared memory IPC contract
+ * (`core.ipc/v1.0` `memory.*` operations).
+ *
+ * Strictly communicates through an injected `CoreHttpClient` / `CoreIpcClient`
+ * (NEVER connects directly to Google Drive).
+ *
+ * Security invariants:
+ * - Refuses secrets, credentials, oversized dumps, full transcripts, and raw
+ *   source code blocks before any IPC call.
+ * - Strictly separates `USER_DIRECT` from `AI_GENERATED` / `IMPORTED` / `UNKNOWN`.
+ * - Deduplicates writes via deterministic `canonical_key` / `idempotencyKey`.
+ * - Enforces context injection budgets and skips expired/deleted/archived records.
+ * - Degrades gracefully on any CORE outage without disrupting OpenCode.
+ */
+
+export type MemoryProvenanceClass = "USER_DIRECT" | "AI_GENERATED" | "IMPORTED" | "UNKNOWN";
+export type MemorySensitivityClass = "ordinary_personal" | "work_internal" | "restricted";
+
+export interface CoreMemoryRecord {
+  readonly record_id: string;
+  readonly canonical_key: string;
+  readonly major_category: string;
+  readonly project: string;
+  readonly tags: readonly string[];
+  readonly title: string;
+  readonly content: string;
+  readonly record_kind: string;
+  readonly storage_format: string;
+  readonly provenance: MemoryProvenanceClass | string;
+  readonly confirmed_fact?: boolean;
+  readonly lifecycle?: string;
+  readonly expires_at?: string | null;
+  readonly version?: number;
+  readonly updated_at?: string;
+}
+
+export interface MemoryWriteInput {
+  readonly project: string;
+  readonly majorCategory?: string;
+  readonly tags?: readonly string[];
+  readonly title: string;
+  readonly content: string;
+  readonly provenance: MemoryProvenanceClass;
+  readonly sensitivity?: MemorySensitivityClass;
+  readonly purpose?: string;
+  readonly canonicalKey?: string;
+  readonly parentId?: string;
+  readonly claimedConfirmedFact?: boolean;
+}
+
+export interface MemoryContextResult {
+  readonly text: string;
+  readonly records: readonly CoreMemoryRecord[];
+  readonly degraded: boolean;
+  readonly skippedExpired: number;
+  readonly truncated: boolean;
+  readonly errorCode?: string;
+}
+
+export interface MemoryWriteOutcome {
+  readonly ok: boolean;
+  readonly record?: CoreMemoryRecord;
+  readonly status?: string;
+  readonly reason?: string;
+  readonly rejectedLocally?: boolean;
+}
+
+export const MAX_MEMORY_CONTENT_CHARS = 4_096;
+export const DEFAULT_CONTEXT_MAX_ITEMS = 5;
+export const DEFAULT_CONTEXT_MAX_CHARS = 2_000;
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/iu,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/u,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/u,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/u,
+  /\bAuthorization:\s*Bearer\s+\S+/iu,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/iu,
+  /\b(?:api[_-]?key|password|passwd|secret|access[_-]?token|refresh[_-]?token)\s*[:=]\s*["']?[^\s"']{6,}/iu,
+];
+
+export function validateMemoryWriteContent(content: string): {
+  readonly ok: true;
+} | {
+  readonly ok: false;
+  readonly reason: "empty_content" | "content_too_large" | "contains_secret" | "raw_code_dump";
+} {
+  if (typeof content !== "string" || !content.trim()) {
+    return { ok: false, reason: "empty_content" };
+  }
+  const trimmed = content.trim();
+  if (trimmed.length > MAX_MEMORY_CONTENT_CHARS) {
+    return { ok: false, reason: "content_too_large" };
+  }
+  for (const rx of SECRET_PATTERNS) {
+    if (rx.test(trimmed)) {
+      return { ok: false, reason: "contains_secret" };
+    }
+  }
+  // Reject large raw fenced code blocks (summaries belong in memory, not source files).
+  const fenceMatches = trimmed.match(/```[\s\S]*?```/gu);
+  if (fenceMatches) {
+    const fencedLines = fenceMatches.reduce((acc, block) => acc + block.split(/\r?\n/u).length, 0);
+    if (fencedLines > 20) {
+      return { ok: false, reason: "raw_code_dump" };
+    }
+  }
+  return { ok: true };
+}
+
+export function computeMemoryIdempotencyKey(input: {
+  readonly project: string;
+  readonly majorCategory: string;
+  readonly title: string;
+  readonly content: string;
+}): string {
+  const normalized = [
+    input.project.trim().toLowerCase(),
+    input.majorCategory.trim().toLowerCase(),
+    input.title.trim().toLowerCase(),
+    input.content.trim().replace(/\s+/gu, " "),
+  ].join("\n");
+  return `mem-idem-${createHash("sha256").update(normalized).digest("hex").slice(0, 24)}`;
+}
+
+export function computeCanonicalKey(input: {
+  readonly project: string;
+  readonly majorCategory: string;
+  readonly title: string;
+}): string {
+  const slug = input.title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 48) || "note";
+  const proj = input.project.trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, "-").slice(0, 32) || "core";
+  const cat = input.majorCategory.trim().toLowerCase().replace(/[^a-z0-9_-]+/gu, "-").slice(0, 24) || "general";
+  return `${proj}:${cat}:${slug}`;
+}
+
+export function isRecordExpired(record: CoreMemoryRecord, nowMs = Date.now()): boolean {
+  if (!record.expires_at) return false;
+  const expMs = Date.parse(record.expires_at);
+  if (!Number.isFinite(expMs)) return true; // fail closed on unparseable expiry
+  return nowMs >= expMs;
+}
+
+export function formatMemoryContextBlock(
+  records: readonly CoreMemoryRecord[],
+  options: {
+    readonly maxItems?: number;
+    readonly maxChars?: number;
+    readonly nowMs?: number;
+  } = {},
+): MemoryContextResult {
+  const maxItems = options.maxItems ?? DEFAULT_CONTEXT_MAX_ITEMS;
+  const maxChars = options.maxChars ?? DEFAULT_CONTEXT_MAX_CHARS;
+  const nowMs = options.nowMs ?? Date.now();
+
+  let skippedExpired = 0;
+  const eligible = records.filter((rec) => {
+    if (!rec || typeof rec.content !== "string" || !rec.content.trim()) return false;
+    if (rec.lifecycle && rec.lifecycle !== "active") return false;
+    if (isRecordExpired(rec, nowMs)) {
+      skippedExpired += 1;
+      return false;
+    }
+    return true;
+  });
+
+  // Prioritize USER_DIRECT and confirmed facts before AI_GENERATED notes.
+  eligible.sort((a, b) => {
+    const score = (r: CoreMemoryRecord) =>
+      (r.provenance === "USER_DIRECT" ? 4 : 0) + (r.confirmed_fact ? 2 : 0);
+    return score(b) - score(a);
+  });
+
+  const selected: CoreMemoryRecord[] = [];
+  const lines: string[] = [];
+  let usedChars = 0;
+  let truncated = false;
+  const seenKeys = new Set<string>();
+
+  for (const rec of eligible) {
+    if (selected.length >= maxItems) {
+      truncated = true;
+      break;
+    }
+    if (seenKeys.has(rec.canonical_key)) continue;
+    const provTag = rec.provenance === "USER_DIRECT" ? "USER_DIRECT" : "AI_GENERATED_OR_OTHER";
+    const line = `- [${provTag} | ${rec.project}/${rec.major_category}] ${rec.title}: ${rec.content.trim().replace(/\s+/gu, " ")}`;
+    if (usedChars + line.length > maxChars) {
+      truncated = true;
+      break;
+    }
+    seenKeys.add(rec.canonical_key);
+    selected.push(rec);
+    lines.push(line);
+    usedChars += line.length + 1;
+  }
+
+  return Object.freeze({
+    text: lines.length > 0 ? `[CORE Shared Memory Context]\n${lines.join("\n")}` : "",
+    records: Object.freeze(selected),
+    degraded: false,
+    skippedExpired,
+    truncated,
+  });
+}
+
+/**
+ * Extract concise, safe candidate notes from a single turn message.
+ * NEVER extracts full transcripts, code blocks, or secrets.
+ * Assistant-originated notes are strictly marked `AI_GENERATED`.
+ */
+export function extractMemoryCandidatesFromTurn(input: {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly project: string;
+}): readonly MemoryWriteInput[] {
+  if (!input.text || !input.text.trim()) return [];
+  const out: MemoryWriteInput[] = [];
+  const lines = input.text.split(/\r?\n/u);
+  for (const raw of lines) {
+    const line = raw.trim();
+    const match = line.match(/^(?:remember|note|decision|todo|記憶|決定|方針)\s*[:：]\s*(.+)$/iu);
+    if (!match) continue;
+    const body = match[1].trim();
+    if (!validateMemoryWriteContent(body).ok) continue;
+    const isDecision = /^(?:decision|決定|方針)/iu.test(line);
+    const provenance: MemoryProvenanceClass = input.role === "user" ? "USER_DIRECT" : "AI_GENERATED";
+    out.push({
+      project: input.project,
+      majorCategory: isDecision ? "decision" : "note",
+      tags: isDecision ? ["decision"] : ["note"],
+      title: body.slice(0, 48),
+      content: body,
+      provenance,
+      claimedConfirmedFact: false,
+    });
+    if (out.length >= 3) break;
+  }
+  return Object.freeze(out);
+}
+
+export class CoreSharedMemoryClient {
+  private readonly writtenKeys = new Set<string>();
+
+  constructor(private readonly client: Pick<CoreIpcClient, "call">) {}
+
+  async searchMemory(params: {
+    readonly query?: string;
+    readonly project?: string;
+    readonly majorCategory?: string;
+    readonly tag?: string;
+  }): Promise<readonly CoreMemoryRecord[]> {
+    const res = await this.client.call<{ records?: readonly CoreMemoryRecord[] }>("memory.search", {
+      ...(params.query ? { query: params.query } : {}),
+      ...(params.project ? { project: params.project } : {}),
+      ...(params.majorCategory ? { major_category: params.majorCategory } : {}),
+      ...(params.tag ? { tag: params.tag } : {}),
+      enforce_reader: true,
+    });
+    return Array.isArray(res?.records) ? res.records : [];
+  }
+
+  async getMemory(recordId: string): Promise<CoreMemoryRecord> {
+    return this.client.call<CoreMemoryRecord>("memory.get", { record_id: recordId });
+  }
+
+  async writeMemory(input: MemoryWriteInput, operation: "memory.write" | "memory.propose_update" = "memory.write"): Promise<MemoryWriteOutcome> {
+    const check = validateMemoryWriteContent(input.content);
+    if ("reason" in check) {
+      return Object.freeze({ ok: false, rejectedLocally: true, reason: check.reason });
+    }
+    const majorCategory = input.majorCategory ?? "general";
+    const canonicalKey = input.canonicalKey ?? computeCanonicalKey({
+      project: input.project,
+      majorCategory,
+      title: input.title,
+    });
+    const idemKey = computeMemoryIdempotencyKey({
+      project: input.project,
+      majorCategory,
+      title: input.title,
+      content: input.content,
+    });
+    if (operation === "memory.write" && this.writtenKeys.has(idemKey)) {
+      return Object.freeze({ ok: true, status: "deduplicated_local", reason: "already_written_in_session" });
+    }
+
+    // Strict provenance invariant: never claim user-direct or confirmed-fact for AI_GENERATED/IMPORTED/UNKNOWN.
+    const isUserDirect = input.provenance === "USER_DIRECT";
+    const res = await this.client.call<{
+      ok?: boolean;
+      record?: CoreMemoryRecord;
+      status?: string;
+      reason?: string;
+    }>(
+      operation,
+      {
+        canonical_key: canonicalKey,
+        major_category: majorCategory,
+        project: input.project,
+        tags: [...(input.tags ?? [])],
+        title: input.title,
+        content: input.content.trim(),
+        provenance: input.provenance,
+        source_environment: "opencode",
+        target_services: ["core", "opencode"],
+        purpose: input.purpose ?? "shared_context",
+        sensitivity: input.sensitivity ?? "ordinary_personal",
+        ...(input.parentId ? { parent_id: input.parentId } : {}),
+        claimed_user_direct: isUserDirect,
+        claimed_confirmed_fact: isUserDirect && Boolean(input.claimedConfirmedFact),
+        idempotency_key: idemKey,
+      },
+      { idempotencyKey: idemKey },
+    );
+    if (res?.ok !== false && operation === "memory.write") {
+      this.writtenKeys.add(idemKey);
+    }
+    return Object.freeze({
+      ok: res?.ok !== false,
+      record: res?.record,
+      status: res?.status,
+      reason: res?.reason,
+    });
+  }
+
+  async proposeMemoryUpdate(input: MemoryWriteInput): Promise<MemoryWriteOutcome> {
+    return this.writeMemory(input, "memory.propose_update");
+  }
+
+  async deleteMemory(recordId: string, reason: string): Promise<{ readonly ok: boolean }> {
+    const res = await this.client.call<{ ok?: boolean }>("memory.delete_duty", {
+      record_id: recordId,
+      reason: reason.trim() || "user_requested_delete",
+    });
+    return Object.freeze({ ok: Boolean(res?.ok) });
+  }
+
+  async fetchContextForTask(input: {
+    readonly query?: string;
+    readonly project?: string;
+    readonly majorCategory?: string;
+    readonly tag?: string;
+    readonly maxItems?: number;
+    readonly maxChars?: number;
+    readonly nowMs?: number;
+  }): Promise<MemoryContextResult> {
+    try {
+      const records = await this.searchMemory({
+        query: input.query,
+        project: input.project,
+        majorCategory: input.majorCategory,
+        tag: input.tag,
+      });
+      return formatMemoryContextBlock(records, {
+        maxItems: input.maxItems,
+        maxChars: input.maxChars,
+        nowMs: input.nowMs,
+      });
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code ?? "CORE_ERROR")
+        : "CORE_ERROR";
+      return Object.freeze({
+        text: "",
+        records: Object.freeze([]),
+        degraded: true,
+        skippedExpired: 0,
+        truncated: false,
+        errorCode: code,
+      });
+    }
+  }
+}

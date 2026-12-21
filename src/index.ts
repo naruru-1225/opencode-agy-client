@@ -9,6 +9,7 @@ import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } from "./guardian-runtime.js";
 import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
+import { CoreSharedMemoryClient } from "./core-memory-client.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -184,6 +185,7 @@ export default Plugin.define({
       ["guardian_adapter", { id: "guardian_adapter", state: "unknown", checkedAtMs: Date.now() }],
     ]);
     let coreClient: CoreHttpClient | CoreIpcClient | undefined;
+    let coreMemoryClient: CoreSharedMemoryClient | undefined;
     let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
     const recordHealth = (snap: SubsystemHealthSnapshot) => {
       healthSnapshots.set(snap.id, snap);
@@ -210,6 +212,7 @@ export default Plugin.define({
           : new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, clientId, timeoutMs });
         const hs = await coreClient.connect();
         coreDelegationPort = createCoreIpcDelegationPort(coreClient);
+        coreMemoryClient = new CoreSharedMemoryClient(coreClient);
         recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });
         const telemetryEvt = createTelemetryEvent({
           eventId: `core_hs_${Date.now()}`,
@@ -235,10 +238,12 @@ export default Plugin.define({
         bridge.addStartupWarning("core", `CORE IPC connection failed (${fault}): ${errStr(err)}`);
         recordHealth({ id: "antigravity_acp", state: "degraded", checkedAtMs: Date.now(), fault, detail: errStr(err) });
         coreClient = undefined;
+        coreMemoryClient = undefined;
         coreDelegationPort = undefined;
       }
     }
     void coreDelegationPort;
+    void coreMemoryClient;
     // Opt-in formal CORE Guardian integration (disabled by default in production).
     const guardianCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
       ? (rawOpts as Record<string, unknown>).guardian
@@ -634,6 +639,7 @@ export default Plugin.define({
         await bridge.disposeAll({ allowHandover });
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
         await quotaBridgeHandle?.close().catch(() => {});
+        coreMemoryClient = undefined;
         await coreClient?.close().catch(() => {});
       })();
       return disposePromise;

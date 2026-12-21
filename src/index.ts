@@ -213,6 +213,7 @@ export default Plugin.define({
         const hs = await coreClient.connect();
         coreDelegationPort = createCoreIpcDelegationPort(coreClient);
         coreMemoryClient = new CoreSharedMemoryClient(coreClient);
+        bridge.setCoreMemoryClient(coreMemoryClient);
         recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });
         const telemetryEvt = createTelemetryEvent({
           eventId: `core_hs_${Date.now()}`,
@@ -243,7 +244,6 @@ export default Plugin.define({
       }
     }
     void coreDelegationPort;
-    void coreMemoryClient;
     // Opt-in formal CORE Guardian integration (disabled by default in production).
     const guardianCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
       ? (rawOpts as Record<string, unknown>).guardian
@@ -640,6 +640,7 @@ export default Plugin.define({
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
         await quotaBridgeHandle?.close().catch(() => {});
         coreMemoryClient = undefined;
+        bridge.setCoreMemoryClient(undefined);
         await coreClient?.close().catch(() => {});
       })();
       return disposePromise;

@@ -13,7 +13,7 @@ import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGemini
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import type { CombinedReviewDecision } from "./guardian-runtime.js";
-import { extractMemoryCandidatesFromTurn, type CoreSharedMemoryClient } from "./core-memory-client.js";
+import { deriveProjectId, extractMemoryCandidatesFromTurn, type CoreSharedMemoryClient } from "./core-memory-client.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
@@ -3107,7 +3107,7 @@ export class AgySessionBridge {
                       .map((b: any) => String(b.text))
                       .join("\n")
                       .trim();
-                    const project = path.basename(s.cwd || bridge.defaultCwd || "core");
+                    const project = deriveProjectId(s.cwd || bridge.defaultCwd || "core");
                     const memCtx = await bridge.coreMemoryClient.fetchContextForTask({
                       project,
                       query: userText ? userText.replace(/\s+/gu, " ").slice(0, 120) : undefined,

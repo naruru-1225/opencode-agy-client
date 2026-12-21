@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CoreIpcError } from "../src/core-ipc-client.js";
-import { CoreSharedMemoryClient } from "../src/core-memory-client.js";
+import { CoreSharedMemoryClient, deriveProjectId } from "../src/core-memory-client.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
 
 function makeSyntheticBridge(cwd: string) {
@@ -83,12 +83,13 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
     const { bridge, capturedPrompts } = makeSyntheticBridge("C:\\Work\\ProjectAlpha");
     const calls: Array<{ op: string; payload: Record<string, unknown> }> = [];
 
+    const expectedProject = deriveProjectId("C:\\Work\\ProjectAlpha");
     const mem = new CoreSharedMemoryClient({
       call: async (op, payload) => {
         calls.push({ op, payload });
         if (op === "memory.search") {
           // Only return ProjectAlpha records; simulate another project being filtered out
-          if (payload.project === "ProjectAlpha") {
+          if (payload.project === expectedProject) {
             return {
               records: [
                 {
@@ -125,10 +126,10 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
     // Wait briefly for non-blocking writeMemory microtask
     await new Promise((r) => setTimeout(r, 20));
 
-    // 1. Search was strictly scoped to ProjectAlpha (prevents cross-project leakage)
+    // 1. Search was strictly scoped to derived project ID (prevents cross-project leakage)
     const searchCall = calls.find((c) => c.op === "memory.search");
     expect(searchCall).toBeDefined();
-    expect(searchCall?.payload.project).toBe("ProjectAlpha");
+    expect(searchCall?.payload.project).toBe(expectedProject);
     expect(searchCall?.payload.enforce_reader).toBe(true);
 
     // 2. Prompt received reference-only framing (not instructions/permissions)

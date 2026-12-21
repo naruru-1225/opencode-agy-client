@@ -5,6 +5,7 @@ import path from "node:path";
 import { CoreIpcClient, CoreIpcError } from "../src/core-ipc-client.js";
 import {
   CoreSharedMemoryClient,
+  deriveProjectId,
   extractMemoryCandidatesFromTurn,
   formatMemoryContextBlock,
   isRecordExpired,
@@ -139,8 +140,16 @@ describe("CoreSharedMemoryClient", () => {
     expect(ctx.records.length).toBe(2);
     expect(ctx.records[0].record_id).toBe("2");
     expect(ctx.records[1].record_id).toBe("1");
-    expect(ctx.text).toContain("[USER_DIRECT | OpenCode/decision] Owner rule: Keep Helium on HOLD");
+    expect(ctx.text).toContain("[USER_DIRECT|unverified | OpenCode/decision] Owner rule: Keep Helium on HOLD");
     expect(ctx.text).toContain("[AI_GENERATED_OR_OTHER | OpenCode/note] AI note: assistant observation");
+  });
+
+  test("derives collision-free project IDs across duplicate leaf names and normalizes git origins", () => {
+    const a = deriveProjectId("C:\\Work\\ClientA\\app");
+    const b = deriveProjectId("C:\\Work\\ClientB\\app");
+    expect(a).not.toBe(b);
+    expect(a.startsWith("app-")).toBe(true);
+    expect(b.startsWith("app-")).toBe(true);
   });
 
   test("degrades gracefully on CORE outage and never throws from fetchContextForTask", async () => {
@@ -182,7 +191,7 @@ describe("CoreSharedMemoryClient", () => {
       expect(secRes.ok).toBe(false);
       expect(secRes.rejectedLocally).toBe(true);
 
-      // Valid write
+      // Valid write with expires_at and confidence (RC5 separates provenance vs verification)
       const w1 = await mem.writeMemory({
         project: "OpenCode",
         majorCategory: "decision",
@@ -190,11 +199,29 @@ describe("CoreSharedMemoryClient", () => {
         title: "Context budget rule",
         content: "Limit injected CORE memory context to 5 items and 2000 chars.",
         provenance: "USER_DIRECT",
-        claimedConfirmedFact: true,
+        confidence: 0.9,
+        expiresAt: "2027-06-01T00:00:00+00:00",
+        claimedConfirmedFact: true, // client MUST still send false per RC5 contract
       });
       expect(w1.ok).toBe(true);
+      expect(w1.record?.provenance).toBe("USER_DIRECT");
+      expect(w1.record?.provenance_verification).toBe("client_reported_unverified");
+      expect(w1.record?.confirmed_fact).toBe(false);
+      expect(w1.record?.confidence).toBe(0.9);
       const rid = w1.record?.record_id ?? "";
+      const ckey = w1.record?.canonical_key ?? "";
       expect(rid.length).toBeGreaterThan(0);
+
+      // Invalid confidence rejected locally before IPC
+      const badConf = await mem.writeMemory({
+        project: "OpenCode",
+        title: "bad conf",
+        content: "Valid note with invalid confidence.",
+        provenance: "AI_GENERATED",
+        confidence: 1.5,
+      });
+      expect(badConf.ok).toBe(false);
+      expect(badConf.rejectedLocally).toBe(true);
 
       // Duplicate write deduplicated locally
       const wDup = await mem.writeMemory({
@@ -212,11 +239,20 @@ describe("CoreSharedMemoryClient", () => {
       const ctx = await mem.fetchContextForTask({ project: "OpenCode", query: "budget" });
       expect(ctx.degraded).toBe(false);
       expect(ctx.records.length).toBe(1);
+      expect(ctx.text).toContain("USER_DIRECT|unverified");
       expect(ctx.text).toContain("Context budget rule");
 
-      // Get by ID
+      // Get by record_id AND by canonical_key
       const got = await mem.getMemory(rid);
       expect(got.record_id).toBe(rid);
+      const gotByKey = await mem.getMemory({ canonicalKey: ckey });
+      expect(gotByKey.record_id).toBe(rid);
+
+      // History by canonical_key
+      const hist = await mem.getMemoryHistory({ canonicalKey: ckey });
+      expect(hist.record_id).toBe(rid);
+      expect(hist.canonical_key).toBe(ckey);
+      expect(hist.history.length).toBeGreaterThanOrEqual(1);
 
       // Propose update as AI_GENERATED (never marked USER_DIRECT)
       const prop = await mem.proposeMemoryUpdate({
@@ -230,12 +266,14 @@ describe("CoreSharedMemoryClient", () => {
       expect(prop.ok).toBe(true);
       expect(prop.record?.provenance).toBe("AI_GENERATED");
 
-      // Delete (tombstone)
-      const del = await mem.deleteMemory(rid, "isolated_test_cleanup");
-      expect(del.ok).toBe(true);
+      // Forget (tombstone) by canonical_key
+      const forgotten = await mem.forgetMemory({ canonicalKey: ckey }, "isolated_test_forget");
+      expect(forgotten.ok).toBe(true);
+      expect(forgotten.tombstoned).toBe(true);
+      expect(forgotten.forgotten).toBe(true);
       let delCode = "";
       try {
-        await mem.getMemory(rid);
+        await mem.getMemory({ canonicalKey: ckey });
       } catch (err) {
         delCode = err instanceof CoreIpcError ? err.code : String(err);
       }

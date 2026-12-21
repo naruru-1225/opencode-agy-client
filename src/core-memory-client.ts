@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { CoreIpcClient } from "./core-ipc-client.js";
 
 /**
@@ -31,6 +33,8 @@ export interface CoreMemoryRecord {
   readonly record_kind: string;
   readonly storage_format: string;
   readonly provenance: MemoryProvenanceClass | string;
+  readonly provenance_verification?: "verified" | "client_reported_unverified" | string;
+  readonly confidence?: number;
   readonly confirmed_fact?: boolean;
   readonly lifecycle?: string;
   readonly expires_at?: string | null;
@@ -49,7 +53,29 @@ export interface MemoryWriteInput {
   readonly purpose?: string;
   readonly canonicalKey?: string;
   readonly parentId?: string;
+  readonly expiresAt?: string;
+  readonly confidence?: number;
   readonly claimedConfirmedFact?: boolean;
+}
+
+export interface MemoryLookupRef {
+  readonly recordId?: string;
+  readonly canonicalKey?: string;
+}
+
+export interface MemoryHistoryResult {
+  readonly record_id: string;
+  readonly canonical_key: string;
+  readonly version: number;
+  readonly lifecycle: string;
+  readonly history: readonly Record<string, unknown>[];
+}
+
+export interface MemoryForgetResult {
+  readonly ok: boolean;
+  readonly record_id?: string;
+  readonly tombstoned?: boolean;
+  readonly forgotten?: boolean;
 }
 
 export interface MemoryContextResult {
@@ -143,6 +169,42 @@ export function computeCanonicalKey(input: {
   return `${proj}:${cat}:${slug}`;
 }
 
+/**
+ * Derive a collision-free, cross-platform project identifier.
+ * - Prefers normalized git origin `owner/repo` so Mac and Windows share the same ID.
+ * - Falls back to `<basename>-<sha256_8(normalized_abs_path)>` so distinct directories
+ *   sharing the same leaf name never collide.
+ */
+export function deriveProjectId(cwd: string): string {
+  const raw = (cwd || "").trim();
+  if (!raw) return "core";
+  const normalized = path.resolve(raw).replace(/\\/g, "/").replace(/\/+$/u, "");
+  try {
+    let cur = normalized;
+    for (let i = 0; i < 6; i++) {
+      const cfgPath = path.join(cur, ".git", "config");
+      if (existsSync(cfgPath)) {
+        const cfg = readFileSync(cfgPath, "utf8");
+        const m = cfg.match(/\[remote "origin"\][\s\S]*?url\s*=\s*(\S+)/iu);
+        if (m) {
+          const url = m[1].trim().replace(/\.git$/iu, "");
+          const slug = url.match(/[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)$/u);
+          if (slug) return slug[1].toLowerCase();
+        }
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  } catch {
+    // fall through to path-hashed ID
+  }
+  const base = path.basename(normalized).toLowerCase().replace(/[^a-z0-9._-]+/gu, "-").replace(/^-+|-+$/gu, "") || "project";
+  const shortHash = createHash("sha256").update(normalized.toLowerCase()).digest("hex").slice(0, 8);
+  return `${base}-${shortHash}`;
+}
+
 export function isRecordExpired(record: CoreMemoryRecord, nowMs = Date.now()): boolean {
   if (!record.expires_at) return false;
   const expMs = Date.parse(record.expires_at);
@@ -173,10 +235,12 @@ export function formatMemoryContextBlock(
     return true;
   });
 
-  // Prioritize USER_DIRECT and confirmed facts before AI_GENERATED notes.
+  // Prioritize verified USER_DIRECT > unverified USER_DIRECT > confirmed > AI_GENERATED.
   eligible.sort((a, b) => {
     const score = (r: CoreMemoryRecord) =>
-      (r.provenance === "USER_DIRECT" ? 4 : 0) + (r.confirmed_fact ? 2 : 0);
+      (r.provenance === "USER_DIRECT" && r.provenance_verification === "verified" ? 8 : 0) +
+      (r.provenance === "USER_DIRECT" ? 4 : 0) +
+      (r.confirmed_fact ? 2 : 0);
     return score(b) - score(a);
   });
 
@@ -192,7 +256,12 @@ export function formatMemoryContextBlock(
       break;
     }
     if (seenKeys.has(rec.canonical_key)) continue;
-    const provTag = rec.provenance === "USER_DIRECT" ? "USER_DIRECT" : "AI_GENERATED_OR_OTHER";
+    const provTag =
+      rec.provenance === "USER_DIRECT"
+        ? rec.provenance_verification === "verified"
+          ? "USER_DIRECT|verified"
+          : "USER_DIRECT|unverified"
+        : "AI_GENERATED_OR_OTHER";
     const line = `- [${provTag} | ${rec.project}/${rec.major_category}] ${rec.title}: ${rec.content.trim().replace(/\s+/gu, " ")}`;
     if (usedChars + line.length > maxChars) {
       truncated = true;
@@ -269,14 +338,27 @@ export class CoreSharedMemoryClient {
     return Array.isArray(res?.records) ? res.records : [];
   }
 
-  async getMemory(recordId: string): Promise<CoreMemoryRecord> {
-    return this.client.call<CoreMemoryRecord>("memory.get", { record_id: recordId });
+  async getMemory(ref: string | MemoryLookupRef): Promise<CoreMemoryRecord> {
+    const payload = typeof ref === "string"
+      ? { record_id: ref }
+      : ref.recordId
+        ? { record_id: ref.recordId }
+        : { canonical_key: ref.canonicalKey };
+    return this.client.call<CoreMemoryRecord>("memory.get", payload);
+  }
+
+  async getMemoryHistory(ref: MemoryLookupRef): Promise<MemoryHistoryResult> {
+    const payload = ref.recordId ? { record_id: ref.recordId } : { canonical_key: ref.canonicalKey };
+    return this.client.call<MemoryHistoryResult>("memory.history", payload);
   }
 
   async writeMemory(input: MemoryWriteInput, operation: "memory.write" | "memory.propose_update" = "memory.write"): Promise<MemoryWriteOutcome> {
     const check = validateMemoryWriteContent(input.content);
     if ("reason" in check) {
       return Object.freeze({ ok: false, rejectedLocally: true, reason: check.reason });
+    }
+    if (input.confidence !== undefined && (!Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 1)) {
+      return Object.freeze({ ok: false, rejectedLocally: true, reason: "invalid_confidence" });
     }
     const majorCategory = input.majorCategory ?? "general";
     const canonicalKey = input.canonicalKey ?? computeCanonicalKey({
@@ -294,7 +376,9 @@ export class CoreSharedMemoryClient {
       return Object.freeze({ ok: true, status: "deduplicated_local", reason: "already_written_in_session" });
     }
 
-    // Strict provenance invariant: never claim user-direct or confirmed-fact for AI_GENERATED/IMPORTED/UNKNOWN.
+    // RC5 invariant: non-core clients (windows_opencode) MUST NOT set claimed_confirmed_fact=true
+    // and MUST NOT set claimed_user_direct=true for AI_GENERATED/IMPORTED/UNKNOWN.
+    // Relayed USER_DIRECT is stored by CORE as provenance_verification="client_reported_unverified".
     const isUserDirect = input.provenance === "USER_DIRECT";
     const res = await this.client.call<{
       ok?: boolean;
@@ -316,8 +400,10 @@ export class CoreSharedMemoryClient {
         purpose: input.purpose ?? "shared_context",
         sensitivity: input.sensitivity ?? "ordinary_personal",
         ...(input.parentId ? { parent_id: input.parentId } : {}),
+        ...(input.expiresAt ? { expires_at: input.expiresAt } : {}),
+        ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
         claimed_user_direct: isUserDirect,
-        claimed_confirmed_fact: isUserDirect && Boolean(input.claimedConfirmedFact),
+        claimed_confirmed_fact: false,
         idempotency_key: idemKey,
       },
       { idempotencyKey: idemKey },
@@ -337,12 +423,23 @@ export class CoreSharedMemoryClient {
     return this.writeMemory(input, "memory.propose_update");
   }
 
-  async deleteMemory(recordId: string, reason: string): Promise<{ readonly ok: boolean }> {
-    const res = await this.client.call<{ ok?: boolean }>("memory.delete_duty", {
-      record_id: recordId,
-      reason: reason.trim() || "user_requested_delete",
+  async forgetMemory(ref: MemoryLookupRef, reason = "explicit_user_forget"): Promise<MemoryForgetResult> {
+    const payload = {
+      ...(ref.recordId ? { record_id: ref.recordId } : { canonical_key: ref.canonicalKey }),
+      reason: reason.trim() || "explicit_user_forget",
+    };
+    const res = await this.client.call<MemoryForgetResult>("memory.forget", payload);
+    return Object.freeze({
+      ok: Boolean(res?.ok),
+      record_id: res?.record_id,
+      tombstoned: res?.tombstoned,
+      forgotten: res?.forgotten,
     });
-    return Object.freeze({ ok: Boolean(res?.ok) });
+  }
+
+  async deleteMemory(recordId: string, reason: string): Promise<{ readonly ok: boolean }> {
+    const res = await this.forgetMemory({ recordId }, reason);
+    return Object.freeze({ ok: res.ok });
   }
 
   async fetchContextForTask(input: {

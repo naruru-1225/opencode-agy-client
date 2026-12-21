@@ -1,7 +1,0 @@
-# CORE memory RC-13 operational notes
-
-Conversation retrieval requests reader-enforced candidates for the exact project and locally ranks lexical matches. It injects no records without a meaningful match. This is deliberately conservative: paraphrases without shared terms may not be found. Search remains bounded by CORE's existing unpaginated `memory.search` response and the existing context budget.
-
-`/agy-status` reports queued, in-flight, unsent, outcome-unknown, rejected, and unrecorded writes. The ledger is capped at 128 unresolved entries and stores only opaque hashes and state, not memory content, server error messages, or credentials. A queue waiting in process memory, an unrecorded write, or a write whose ledger could not be saved is not recoverable after process exit. A persisted `in_flight` entry is treated as outcome-unknown on restart. Ledger failure blocks further sends; it does not block conversation.
-
-There is no automatic retry or replay in RC-13. Unsent and unknown entries remain blocked even after connectivity recovers, and the ledger does not preserve a payload for later replay. Operators must not clear unresolved entries or manually repeat an uncertain write without first reconciling with CORE. A future contract-aware implementation must define durable, atomic idempotency and forget semantics across clients and restarts, provide safe reconciliation and lifecycle management for the ledger, and obtain any needed payload through an explicitly approved mechanism. It must not infer safety merely from a failed lookup.

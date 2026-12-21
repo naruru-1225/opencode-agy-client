@@ -356,7 +356,51 @@ export function extractMemoryCandidatesFromTurn(input: {
 export class CoreSharedMemoryClient {
   private readonly writtenKeys = new Set<string>();
 
-  constructor(private readonly client: Pick<CoreIpcClient, "call">) {}
+  constructor(private readonly client: Pick<CoreIpcClient, "call"> & Partial<Pick<CoreIpcClient, "clientId" | "connect" | "isConnected" | "handshakeInfo" | "outboxScope" | "outboxDurable">>) {}
+
+  get clientId(): string { return this.client.clientId ?? "windows_opencode"; }
+  get outboxScope(): string { return this.client.outboxScope ?? this.clientId; }
+
+  async ensureDurableContract(): Promise<void> {
+    if (this.client.outboxDurable === false) throw new Error("DURABLE_CORE_DATABASE_REQUIRED");
+    if (this.client.isConnected === false && this.client.connect) await this.client.connect();
+    const capabilities = this.client.handshakeInfo?.capabilities;
+    if (this.client.handshakeInfo?.clientId !== this.clientId || !capabilities?.includes("memory.generation") || !capabilities.includes("memory.write_status")) {
+      throw new Error("CORE_RC6_REQUIRED");
+    }
+  }
+
+  async generation(canonicalKey: string): Promise<number> {
+    const res = await this.client.call<{ canonical_key: string; generation: number }>("memory.generation", { canonical_key: canonicalKey });
+    if (res.canonical_key !== canonicalKey || !Number.isSafeInteger(res.generation) || res.generation < 0) throw new Error("INVALID_GENERATION");
+    return res.generation;
+  }
+
+  async durableStatus(key: string, operation: string): Promise<{ status: string; ok?: boolean }> {
+    return this.client.call("memory.write_status", { operation, idempotency_key: key });
+  }
+
+  async durableSend(payload: Record<string, unknown>, key: string): Promise<MemoryWriteOutcome> {
+    const res = await this.client.call<MemoryWriteOutcome>("memory.write", payload, { idempotencyKey: key });
+    if (typeof res.ok !== "boolean" || typeof res.status !== "string") throw new Error("INVALID_WRITE_RESPONSE");
+    return res;
+  }
+
+  prepareDurablePayload(input: MemoryWriteInput): Record<string, unknown> {
+    const validation = validateMemoryWriteContent(input.content);
+    if (!validation.ok) throw new Error("INVALID_CONTENT");
+    if (input.confidence !== undefined && (!Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 1)) throw new Error("INVALID_CONFIDENCE");
+    const major = input.majorCategory ?? "general";
+    return {
+      canonical_key: input.canonicalKey ?? computeCanonicalKey({ project: input.project, majorCategory: major, title: input.title }),
+      major_category: major, project: input.project, tags: [...(input.tags ?? [])], title: input.title, content: input.content.trim(),
+      provenance: input.provenance, source_environment: "opencode", target_services: ["core", "opencode"],
+      purpose: input.purpose ?? "shared_context", sensitivity: input.sensitivity ?? "ordinary_personal",
+      ...(input.parentId ? { parent_id: input.parentId } : {}), ...(input.expiresAt ? { expires_at: input.expiresAt } : {}),
+      ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+      claimed_user_direct: input.provenance === "USER_DIRECT", claimed_confirmed_fact: false,
+    };
+  }
 
   async searchMemory(params: {
     readonly query?: string;
@@ -444,11 +488,11 @@ export class CoreSharedMemoryClient {
       },
       { idempotencyKey: idemKey },
     );
-    if (res?.ok !== false && operation === "memory.write") {
+    if (res?.ok === true && operation === "memory.write") {
       this.writtenKeys.add(idemKey);
     }
     return Object.freeze({
-      ok: res?.ok !== false,
+      ok: res?.ok === true,
       record: res?.record,
       status: res?.status,
       reason: res?.reason,

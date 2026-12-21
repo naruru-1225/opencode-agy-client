@@ -1,7 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { CoreIpcError } from "../src/core-ipc-client.js";
 import { CoreSharedMemoryClient, deriveProjectId } from "../src/core-memory-client.js";
 import { AgySessionBridge } from "../src/session-bridge.js";
+
+const previousKey = process.env.OPENCODE_CORE_OUTBOX_KEY;
+process.env.OPENCODE_CORE_OUTBOX_KEY = Buffer.alloc(32, 42).toString("base64");
+afterAll(() => { if (previousKey === undefined) delete process.env.OPENCODE_CORE_OUTBOX_KEY; else process.env.OPENCODE_CORE_OUTBOX_KEY = previousKey; });
 
 function makeSyntheticBridge(cwd: string) {
   const capturedPrompts: any[][] = [];
@@ -85,8 +89,10 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
 
     const expectedProject = deriveProjectId("C:\\Work\\ProjectAlpha");
     const mem = new CoreSharedMemoryClient({
+      handshakeInfo: { clientId: "windows_opencode", capabilities: ["memory.generation", "memory.write_status"] } as any,
       call: async (op, payload) => {
         calls.push({ op, payload });
+        if (op === "memory.generation") return { canonical_key: payload.canonical_key, generation: 0 } as any;
         if (op === "memory.search") {
           // Only return ProjectAlpha records; simulate another project being filtered out
           if (payload.project === expectedProject) {
@@ -160,6 +166,6 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
     await new Promise((r) => setTimeout(r, 20));
     expect(capturedPrompts.length).toBe(1);
     expect(String(capturedPrompts[0][0]?.text ?? "")).not.toContain("CORE Shared Memory Context");
-    expect(bridge.getStatusMarkdown()).toContain("1 outcome unknown");
+    expect(bridge.getStatusMarkdown()).toContain("1 unsent without generation");
   });
 });

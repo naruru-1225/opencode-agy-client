@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -193,7 +193,7 @@ export interface CoreHttpClientOptions {
 export class CoreHttpClient {
   private readonly endpointUrl: string;
   private readonly tokenFile?: string;
-  private readonly clientId: string;
+  readonly clientId: string;
   private readonly timeoutMs: number;
   private bearerToken?: string;
   private handshakeResult?: CoreHandshakeResult;
@@ -210,6 +210,9 @@ export class CoreHttpClient {
     return Boolean(!this.closed && this.handshakeResult);
   }
 
+  get outboxScope(): string { return createHash("sha256").update(`http\n${this.endpointUrl}\n${this.clientId}`).digest("hex"); }
+  get outboxDurable(): boolean { return true; }
+
   get handshakeInfo(): CoreHandshakeResult | undefined {
     return this.handshakeResult;
   }
@@ -221,7 +224,7 @@ export class CoreHttpClient {
     }
     const resp = await this.sendEnvelope<CoreHandshakeResult>("system.handshake", {});
     if (
-      !resp.ok ||
+      resp.ok !== true ||
       !resp.result ||
       resp.result.accepted !== true ||
       resp.result.protocolVersion !== CORE_IPC_PROTOCOL_VERSION ||
@@ -251,7 +254,7 @@ export class CoreHttpClient {
       throw new CoreIpcError("NOT_CONNECTED", "CORE HTTP client is not connected");
     }
     const resp = await this.sendEnvelope<T>(operation, payload, options);
-    if (!resp.ok) {
+    if (resp.ok !== true) {
       throw new CoreIpcError(
         resp.error?.code ?? "REMOTE_ERROR",
         resp.error?.message ?? "CORE HTTP service returned error",
@@ -319,7 +322,7 @@ export class CoreIpcClient {
   private handshakeResult?: CoreHandshakeResult;
   private readonly pythonExecutable: string;
   private readonly coreRoot: string;
-  private readonly clientId: string;
+  readonly clientId: string;
   private readonly mode: CoreServiceMode;
   private readonly dbPath: string;
   private readonly authToken?: string;
@@ -345,6 +348,9 @@ export class CoreIpcClient {
   get isConnected(): boolean {
     return Boolean(this.proc && !this.proc.killed && !this.closed && this.handshakeResult);
   }
+
+  get outboxScope(): string { return createHash("sha256").update(`stdio\n${this.coreRoot}\n${this.dbPath}\n${this.clientId}`).digest("hex"); }
+  get outboxDurable(): boolean { return this.dbPath !== ":memory:" && !/^(?:file:.*[?&]mode=memory|file::memory:)/iu.test(this.dbPath); }
 
   get handshakeInfo(): CoreHandshakeResult | undefined {
     return this.handshakeResult;
@@ -400,7 +406,7 @@ export class CoreIpcClient {
 
     const resp = await this.sendEnvelope<CoreHandshakeResult>("system.handshake", {});
     if (
-      !resp.ok ||
+      resp.ok !== true ||
       !resp.result ||
       resp.result.accepted !== true ||
       resp.result.protocolVersion !== CORE_IPC_PROTOCOL_VERSION ||
@@ -430,7 +436,7 @@ export class CoreIpcClient {
       throw new CoreIpcError("NOT_CONNECTED", "CORE IPC client is not connected");
     }
     const resp = await this.sendEnvelope<T>(operation, payload, options);
-    if (!resp.ok) {
+    if (resp.ok !== true) {
       throw new CoreIpcError(
         resp.error?.code ?? "REMOTE_ERROR",
         resp.error?.message ?? "CORE service returned error",

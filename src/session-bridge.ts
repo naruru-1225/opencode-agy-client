@@ -681,6 +681,8 @@ export class AgySessionBridge {
   public setCoreMemoryClient(client: CoreSharedMemoryClient | undefined): void {
     this.coreMemoryClient = client;
     if (client && !this.coreMemoryOutbox) this.coreMemoryOutbox = new CoreMemoryOutbox(this.ctx.storage);
+    if (client) this.coreMemoryOutbox?.activate(client);
+    else this.coreMemoryOutbox?.dispose();
   }
   private pendingForms = new Map<string, { readonly sessionID: string; readonly formID: string; readonly resolveAccept: (raw: Record<string, unknown>) => void; readonly resolveCancel: () => void; readonly cleanup: () => void }>();
   private codeModeWarning?: string;

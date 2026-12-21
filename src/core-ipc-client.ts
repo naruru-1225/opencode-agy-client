@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -122,6 +122,192 @@ export async function callCoreHttp<T = Record<string, unknown>>(
     return (await resp.json()) as CoreIpcResponse<T>;
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+/**
+ * Read a bearer token from an ACL-protected local file without ever exposing
+ * the token value in errors or logs.
+ */
+export function readCoreTokenFile(tokenFilePath: string): string {
+  if (!tokenFilePath || !path.isAbsolute(tokenFilePath)) {
+    throw new CoreIpcError("INVALID_CONFIG", "core.tokenFile must be an absolute path");
+  }
+  const resolved = path.resolve(tokenFilePath);
+  if (!existsSync(resolved)) {
+    throw new CoreIpcError("TOKEN_FILE_MISSING", "CORE token file does not exist");
+  }
+  let token: string;
+  try {
+    token = readFileSync(resolved, "utf8").trim();
+  } catch {
+    throw new CoreIpcError("TOKEN_FILE_UNREADABLE", "CORE token file could not be read");
+  }
+  if (!token || /[\r\n]/u.test(token)) {
+    throw new CoreIpcError("TOKEN_FILE_INVALID", "CORE token file is empty or malformed");
+  }
+  return token;
+}
+
+/**
+ * Validate remote CORE endpoint URL:
+ * - Requires `https://` for any non-loopback host (full TLS verification preserved).
+ * - Permits `http://` strictly for loopback hosts (`127.0.0.1`, `localhost`, `::1`).
+ */
+export function validateCoreEndpointUrl(endpointUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpointUrl);
+  } catch {
+    throw new CoreIpcError("INVALID_CONFIG", "core.endpointUrl is not a valid URL");
+  }
+  if (parsed.username || parsed.password) {
+    throw new CoreIpcError("INVALID_CONFIG", "core.endpointUrl must not contain embedded credentials");
+  }
+  if (parsed.protocol === "https:") {
+    return parsed.toString();
+  }
+  if (parsed.protocol === "http:") {
+    const h = parsed.hostname.toLowerCase();
+    if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") {
+      return parsed.toString();
+    }
+    throw new CoreIpcError("INVALID_CONFIG", "Non-loopback core.endpointUrl must use https://");
+  }
+  throw new CoreIpcError("INVALID_CONFIG", "core.endpointUrl must use https:// (or loopback http://)");
+}
+
+export interface CoreHttpClientOptions {
+  readonly endpointUrl: string;
+  readonly tokenFile?: string;
+  readonly clientId?: string;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Minimal remote HTTPS/loopback-HTTP client reusing `callCoreHttp`.
+ * Implements the same `connect`/`call`/`close` surface as `CoreIpcClient`
+ * without ever spawning a local CORE process or disabling TLS verification.
+ */
+export class CoreHttpClient {
+  private readonly endpointUrl: string;
+  private readonly tokenFile?: string;
+  private readonly clientId: string;
+  private readonly timeoutMs: number;
+  private bearerToken?: string;
+  private handshakeResult?: CoreHandshakeResult;
+  private closed = false;
+
+  constructor(options: CoreHttpClientOptions) {
+    this.endpointUrl = validateCoreEndpointUrl(options.endpointUrl);
+    this.tokenFile = options.tokenFile;
+    this.clientId = options.clientId?.trim() || "windows_opencode";
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_CORE_IPC_TIMEOUT_MS;
+  }
+
+  get isConnected(): boolean {
+    return Boolean(!this.closed && this.handshakeResult);
+  }
+
+  get handshakeInfo(): CoreHandshakeResult | undefined {
+    return this.handshakeResult;
+  }
+
+  async connect(): Promise<CoreHandshakeResult> {
+    this.closed = false;
+    if (this.tokenFile !== undefined) {
+      this.bearerToken = readCoreTokenFile(this.tokenFile);
+    }
+    const resp = await this.sendEnvelope<CoreHandshakeResult>("system.handshake", {});
+    if (
+      !resp.ok ||
+      !resp.result ||
+      resp.result.accepted !== true ||
+      resp.result.protocolVersion !== CORE_IPC_PROTOCOL_VERSION ||
+      resp.result.authorizesExecution !== false
+    ) {
+      this.handshakeResult = undefined;
+      throw new CoreIpcError(
+        resp.error?.code ?? "PROTOCOL_INCOMPATIBLE",
+        resp.error?.message ?? "CORE HTTP handshake failed version/safety validation",
+        Boolean(resp.error?.retryable),
+      );
+    }
+    this.handshakeResult = Object.freeze(resp.result);
+    return this.handshakeResult;
+  }
+
+  async call<T = Record<string, unknown>>(
+    operation: string,
+    payload: Record<string, unknown> = {},
+    options?: {
+      readonly taskId?: string | null;
+      readonly idempotencyKey?: string | null;
+      readonly deadline?: string | null;
+    },
+  ): Promise<T> {
+    if (!this.isConnected) {
+      throw new CoreIpcError("NOT_CONNECTED", "CORE HTTP client is not connected");
+    }
+    const resp = await this.sendEnvelope<T>(operation, payload, options);
+    if (!resp.ok) {
+      throw new CoreIpcError(
+        resp.error?.code ?? "REMOTE_ERROR",
+        resp.error?.message ?? "CORE HTTP service returned error",
+        Boolean(resp.error?.retryable),
+      );
+    }
+    return (resp.result ?? {}) as T;
+  }
+
+  async sendEnvelope<T = Record<string, unknown>>(
+    operation: string,
+    payload: Record<string, unknown> = {},
+    options?: {
+      readonly taskId?: string | null;
+      readonly idempotencyKey?: string | null;
+      readonly deadline?: string | null;
+    },
+  ): Promise<CoreIpcResponse<T>> {
+    try {
+      const resp = await callCoreHttp<T>(
+        this.endpointUrl,
+        {
+          requestId: randomUUID(),
+          taskId: options?.taskId ?? null,
+          clientId: this.clientId,
+          operation,
+          payload,
+          ...(options?.deadline !== undefined ? { deadline: options.deadline } : {}),
+          ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+        },
+        { bearerToken: this.bearerToken, timeoutMs: this.timeoutMs },
+      );
+      if (!resp || typeof resp !== "object" || resp.protocolVersion !== CORE_IPC_PROTOCOL_VERSION) {
+        this.handshakeResult = undefined;
+        throw new CoreIpcError("PROTOCOL_INCOMPATIBLE", "Response protocolVersion mismatch");
+      }
+      return resp;
+    } catch (err) {
+      if (err instanceof CoreIpcError) throw err;
+      this.handshakeResult = undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAbort = err instanceof Error && (err.name === "AbortError" || /abort/i.test(msg));
+      if (isAbort) {
+        throw new CoreIpcError("TIMEOUT", `CORE HTTP request timed out: ${operation}`, true);
+      }
+      // Redact bearer token if it somehow appeared in an error string.
+      const scrubbed = this.bearerToken && msg.includes(this.bearerToken)
+        ? msg.replaceAll(this.bearerToken, "[REDACTED]")
+        : msg;
+      throw new CoreIpcError("DISCONNECTED", scrubbed, true);
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.handshakeResult = undefined;
+    this.bearerToken = undefined;
   }
 }
 

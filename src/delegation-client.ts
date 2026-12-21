@@ -14,7 +14,9 @@ export interface SafeDelegationInput extends AiDelegationRequest {
   readonly callerAllowedScope: readonly string[];
 }
 
-export function createCoreIpcDelegationPort(client: CoreIpcClient): CoreDelegationPort {
+export function createCoreIpcDelegationPort(
+  client: Pick<CoreIpcClient, "call">,
+): CoreDelegationPort {
   return {
     async submit(request: AiDelegationRequest): Promise<AiDelegationResult> {
       return client.call<AiDelegationResult>("delegation.submit", {

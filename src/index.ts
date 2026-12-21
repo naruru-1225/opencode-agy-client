@@ -8,7 +8,7 @@ import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructions, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } from "./guardian-runtime.js";
-import { CoreIpcClient } from "./core-ipc-client.js";
+import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -183,7 +183,7 @@ export default Plugin.define({
       ["quota_bridge", { id: "quota_bridge", state: "unknown", checkedAtMs: Date.now() }],
       ["guardian_adapter", { id: "guardian_adapter", state: "unknown", checkedAtMs: Date.now() }],
     ]);
-    let coreClient: CoreIpcClient | undefined;
+    let coreClient: CoreHttpClient | CoreIpcClient | undefined;
     let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
     const recordHealth = (snap: SubsystemHealthSnapshot) => {
       healthSnapshots.set(snap.id, snap);
@@ -194,13 +194,20 @@ export default Plugin.define({
       : undefined;
     if (coreCfg && typeof coreCfg === "object" && !Array.isArray(coreCfg) && (coreCfg as Record<string, unknown>).enabled === true) {
       const cRec = coreCfg as Record<string, unknown>;
+      const endpointUrl = typeof cRec.endpointUrl === "string" && cRec.endpointUrl.trim() ? cRec.endpointUrl.trim() : undefined;
+      const tokenFile = typeof cRec.tokenFile === "string" && cRec.tokenFile.trim() ? cRec.tokenFile.trim() : undefined;
       const pythonExecutable = typeof cRec.pythonExecutable === "string" ? cRec.pythonExecutable.trim() : "";
       const coreRoot = typeof cRec.coreRoot === "string" ? cRec.coreRoot.trim() : "";
       const dbPath = typeof cRec.dbPath === "string" && cRec.dbPath.trim() ? cRec.dbPath.trim() : undefined;
       const authToken = typeof cRec.authToken === "string" && cRec.authToken.trim() ? cRec.authToken.trim() : undefined;
+      const clientId = typeof cRec.clientId === "string" && cRec.clientId.trim() ? cRec.clientId.trim() : undefined;
       const timeoutMs = typeof cRec.timeoutMs === "number" ? cRec.timeoutMs : undefined;
       try {
-        coreClient = new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, timeoutMs });
+        // When endpointUrl is set, connect ONLY to the remote CORE HTTPS service;
+        // never spawn a local CORE process or fall back to a competing DB.
+        coreClient = endpointUrl
+          ? new CoreHttpClient({ endpointUrl, tokenFile, clientId, timeoutMs })
+          : new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, clientId, timeoutMs });
         const hs = await coreClient.connect();
         coreDelegationPort = createCoreIpcDelegationPort(coreClient);
         recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });

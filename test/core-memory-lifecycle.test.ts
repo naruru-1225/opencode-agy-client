@@ -96,7 +96,7 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
                   record_id: "mem-a1",
                   canonical_key: "projectalpha:decision:keep-hold",
                   major_category: "decision",
-                  project: "ProjectAlpha",
+                  project: expectedProject,
                   tags: ["decision"],
                   title: "Release rule",
                   content: "Keep Helium HOLD active.",
@@ -120,7 +120,7 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
     bridge.setCoreMemoryClient(mem);
     await runPrimaryTurn(
       bridge,
-      "Continue work.\n決定: Use RC-11 candidate for verification.\nremember: api_key=supersecret12345",
+      "Continue work. What is the Helium release rule?\n決定: Use RC-11 candidate for verification.\nremember: api_key=supersecret12345",
     );
 
     // Wait briefly for non-blocking writeMemory microtask
@@ -156,8 +156,10 @@ describe("CoreSharedMemoryClient integrated in AgySessionBridge turn lifecycle",
     });
     bridge.setCoreMemoryClient(brokenMem);
 
-    await runPrimaryTurn(bridge, "Simple question when CORE is offline.");
+    await runPrimaryTurn(bridge, "Simple question when CORE is offline.\nremember: synthetic offline note");
+    await new Promise((r) => setTimeout(r, 20));
     expect(capturedPrompts.length).toBe(1);
     expect(String(capturedPrompts[0][0]?.text ?? "")).not.toContain("CORE Shared Memory Context");
+    expect(bridge.getStatusMarkdown()).toContain("1 outcome unknown");
   });
 });

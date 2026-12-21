@@ -14,6 +14,7 @@ import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, 
 import { CodeModeHost } from "./code-mode-host.js";
 import type { CombinedReviewDecision } from "./guardian-runtime.js";
 import { deriveProjectId, extractMemoryCandidatesFromTurn, type CoreSharedMemoryClient } from "./core-memory-client.js";
+import { CoreMemoryOutbox } from "./core-memory-outbox.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
@@ -676,8 +677,10 @@ export class AgySessionBridge {
     readonly policyRevision: number;
   }) => Promise<CombinedReviewDecision>;
   private coreMemoryClient?: CoreSharedMemoryClient;
+  private coreMemoryOutbox?: CoreMemoryOutbox;
   public setCoreMemoryClient(client: CoreSharedMemoryClient | undefined): void {
     this.coreMemoryClient = client;
+    if (client && !this.coreMemoryOutbox) this.coreMemoryOutbox = new CoreMemoryOutbox(this.ctx.storage);
   }
   private pendingForms = new Map<string, { readonly sessionID: string; readonly formID: string; readonly resolveAccept: (raw: Record<string, unknown>) => void; readonly resolveCancel: () => void; readonly cleanup: () => void }>();
   private codeModeWarning?: string;
@@ -1356,8 +1359,8 @@ export class AgySessionBridge {
     };
   }
 
-  getStatusSummary = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusPlain(this.getStatusSnapshot(sid), opts);
-  getStatusMarkdown = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusMarkdown(this.getStatusSnapshot(sid), opts);
+  getStatusSummary = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusPlain(this.getStatusSnapshot(sid), opts) + (this.coreMemoryOutbox ? `\n${this.coreMemoryOutbox.status()}` : "");
+  getStatusMarkdown = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusMarkdown(this.getStatusSnapshot(sid), opts) + (this.coreMemoryOutbox ? `\n\n${this.coreMemoryOutbox.status()}` : "");
 
   private loadPersistedCooldown = (): Promise<void> =>
     (this.cooldownLoadPromise ??= (async () => {
@@ -3110,7 +3113,7 @@ export class AgySessionBridge {
                     const project = deriveProjectId(s.cwd || bridge.defaultCwd || "core");
                     const memCtx = await bridge.coreMemoryClient.fetchContextForTask({
                       project,
-                      query: userText ? userText.replace(/\s+/gu, " ").slice(0, 120) : undefined,
+                      query: userText || undefined,
                       maxItems: 5,
                       maxChars: 2_000,
                     }).catch(() => undefined);
@@ -3125,7 +3128,7 @@ export class AgySessionBridge {
                     }
                     if (userText) {
                       for (const candidate of extractMemoryCandidatesFromTurn({ role: "user", text: userText, project })) {
-                        void bridge.coreMemoryClient.writeMemory(candidate).catch(() => {});
+                        bridge.coreMemoryOutbox?.submit(bridge.coreMemoryClient, candidate);
                       }
                     }
                   }

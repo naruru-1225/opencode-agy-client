@@ -210,10 +210,10 @@ export default Plugin.define({
         coreClient = endpointUrl
           ? new CoreHttpClient({ endpointUrl, tokenFile, clientId, timeoutMs })
           : new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, clientId, timeoutMs });
-        const hs = await coreClient.connect();
-        coreDelegationPort = createCoreIpcDelegationPort(coreClient);
         coreMemoryClient = new CoreSharedMemoryClient(coreClient);
         bridge.setCoreMemoryClient(coreMemoryClient);
+        const hs = await coreClient.connect();
+        coreDelegationPort = createCoreIpcDelegationPort(coreClient);
         recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });
         const telemetryEvt = createTelemetryEvent({
           eventId: `core_hs_${Date.now()}`,
@@ -238,8 +238,6 @@ export default Plugin.define({
         const fault = classifyFault(err);
         bridge.addStartupWarning("core", `CORE IPC connection failed (${fault}): ${errStr(err)}`);
         recordHealth({ id: "antigravity_acp", state: "degraded", checkedAtMs: Date.now(), fault, detail: errStr(err) });
-        coreClient = undefined;
-        coreMemoryClient = undefined;
         coreDelegationPort = undefined;
       }
     }

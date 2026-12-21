@@ -218,6 +218,7 @@ export function formatMemoryContextBlock(
     readonly maxItems?: number;
     readonly maxChars?: number;
     readonly nowMs?: number;
+    readonly preserveOrder?: boolean;
   } = {},
 ): MemoryContextResult {
   const maxItems = options.maxItems ?? DEFAULT_CONTEXT_MAX_ITEMS;
@@ -236,7 +237,7 @@ export function formatMemoryContextBlock(
   });
 
   // Prioritize verified USER_DIRECT > unverified USER_DIRECT > confirmed > AI_GENERATED.
-  eligible.sort((a, b) => {
+  if (!options.preserveOrder) eligible.sort((a, b) => {
     const score = (r: CoreMemoryRecord) =>
       (r.provenance === "USER_DIRECT" && r.provenance_verification === "verified" ? 8 : 0) +
       (r.provenance === "USER_DIRECT" ? 4 : 0) +
@@ -280,6 +281,41 @@ export function formatMemoryContextBlock(
     skippedExpired,
     truncated,
   });
+}
+
+const SEARCH_STOP_WORDS = new Set([
+  "about", "after", "again", "also", "and", "are", "can", "could", "for", "from", "have", "how", "please", "remember", "tell", "that", "the", "their", "this", "what", "when", "which", "with", "would", "your",
+  "これ", "それ", "あれ", "こと", "もの", "ため", "よう", "について", "ください", "お願い", "教え", "記憶", "今回", "現在", "確認", "ます", "です", "する", "ある", "いる", "から", "まで", "この", "その", "どう", "何",
+]);
+
+/** Conservative lexical matching: no match means no injected memory. */
+export function rankMemoryForConversation(records: readonly CoreMemoryRecord[], query: string, project: string): CoreMemoryRecord[] {
+  const normalize = (s: string) => s.normalize("NFKC").toLocaleLowerCase();
+  const segmenter = new Intl.Segmenter("ja", { granularity: "word" });
+  const tokens = new Set<string>();
+  for (const part of segmenter.segment(normalize(query).slice(0, 8000))) {
+    if (!part.isWordLike) continue;
+    const token = part.segment;
+    if (SEARCH_STOP_WORDS.has(token)) continue;
+    if (/^[a-z0-9_-]+$/u.test(token) ? token.length < 4 : token.length < 2) continue;
+    tokens.add(token);
+    if (tokens.size >= 64) break;
+  }
+  if (!tokens.size) return [];
+  return records.flatMap((rec) => {
+    if (!rec || rec.project !== project || typeof rec.title !== "string" || typeof rec.content !== "string") return [];
+    const title = normalize(rec.title), content = normalize(rec.content);
+    let score = 0;
+    for (const token of tokens) {
+      // Require whole English words to avoid short substring coincidences.
+      const matches = (text: string) => /^[a-z0-9_-]+$/u.test(token)
+        ? text.split(/[^a-z0-9_-]+/u).includes(token)
+        : text.includes(token);
+      if (matches(title)) score += 4;
+      else if (matches(content)) score += 2;
+    }
+    return score >= 2 ? [{ rec, score }] : [];
+  }).sort((a, b) => b.score - a.score).map(({ rec }) => rec);
 }
 
 /**
@@ -452,16 +488,17 @@ export class CoreSharedMemoryClient {
     readonly nowMs?: number;
   }): Promise<MemoryContextResult> {
     try {
+      if (!input.project || !input.query?.trim()) return formatMemoryContextBlock([]);
       const records = await this.searchMemory({
-        query: input.query,
         project: input.project,
         majorCategory: input.majorCategory,
         tag: input.tag,
       });
-      return formatMemoryContextBlock(records, {
+      return formatMemoryContextBlock(rankMemoryForConversation(records, input.query, input.project), {
         maxItems: input.maxItems,
         maxChars: input.maxChars,
         nowMs: input.nowMs,
+        preserveOrder: true,
       });
     } catch (err) {
       const code = err && typeof err === "object" && "code" in err

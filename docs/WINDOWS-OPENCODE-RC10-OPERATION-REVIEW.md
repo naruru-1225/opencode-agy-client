@@ -135,8 +135,46 @@ pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deplo
 pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -RollbackToRc14
 ```
 
-## 7. Out-of-Scope / Preserved
+## 7. RC16 Patch Candidate Cutover Readiness (`policyVerdict: "pass"` Fix)
 
-- Production RC14 vendor (`agy-client-0.8.0-rc14`), existing sessions, memory, credentials, DPAPI key, signed Guardian v0.1.0, Mac CORE settings: **untouched**.
+- **Approved source commit / package (unchanged)**:
+  - Commit: `2d4b1850ba5bfb4e5f69c21e4f5e86aa8d7648ab`
+  - Package: `F:\naruk\デスクトップ\app_dev\LLMDevelop\agy-client-rc16-artifact\opencode-agy-client-0.8.0.tgz`
+  - SHA-256: `e93e196f63ddac68132cf6ee81518f626042b1205c811968954daad990fdf89d` (`339,923 bytes`, `49 files`)
+- **Full host regression suite (`2d4b185`)**:
+  - `bun test` (host environment): **531 pass / 1 parallel-load timeout** (`code-mode-host.test.ts` at 5001.75ms vs 5000ms limit); re-running `test/code-mode-host.test.ts` standalone passed **4/4** (`1829.21ms`, total **532/532 effective PASS**, 0 regressions).
+- **Parameterized deployment script** (`rc15-deployment\switch-to-rc15.ps1`):
+  - Removed hardcoded `rc15` target / `rc14` rollback paths; now accepts `-TargetTag` (default `rc16`), `-RollbackTag` (default `rc15`), and `-RollbackToPrevious`.
+  - Unpacks RC16 side-by-side into `vendor\agy-client-0.8.0-rc16`, preserving **both** RC15 and RC14 untouched.
+  - On failure, restores pre-switch `opencode.json` (RC15) **without ever overwriting live SQLite DB**.
+- **Dry-run & isolated verification**:
+  - Host `-DryRun` (`-EnableOperationReview`, `-DisableOperationReviewOnly`, `-RollbackToPrevious` with `-TargetTag rc16 -RollbackTag rc15`): **PASS** (`guiCount=0 cliCount=1 backendListening=True sqliteFound=True dpapiKeyExists=True`).
+  - Isolated switch / simulated-failure auto-rollback / explicit RC15 rollback: **PASS** (`rc14Ok=True`, `rc15Ok=True`, `dbPreserved=True`, 49 files extracted to `rc16`, explicit rollback switched cleanly to `rc15`).
+
+### Commit-Pinned RC16 Owner Commands (Not Yet Executed on Production)
+
+```powershell
+# 1) Pre-flight dry-run (RC16 target, RC15 rollback)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -DryRun -EnableOperationReview -TargetTag rc16 -RollbackTag rc15
+
+# 2) Production cutover to RC16 (ONLY after owner approval; preserves RC15, RC14 & live SQLite DB)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -EnableOperationReview -TargetTag rc16 -RollbackTag rc15
+
+# 3) Post-apply verification (handshake, status, speed-first, Safety Policy, normal review, memory & Quota)
+bun run "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\verify-rc15-core.ts" --include-decision2-probe
+
+# 4) Degrade: disable RC10 operation review only (keep RC16 vendor)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -DisableOperationReviewOnly -TargetTag rc16 -RollbackTag rc15
+
+# 5) Rollback to RC15 (default previous version; live SQLite DB NOT overwritten)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -RollbackToPrevious -TargetTag rc16 -RollbackTag rc15
+
+# 6) Emergency rollback to RC14 (only if RC15 is also unusable; live SQLite DB NOT overwritten)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -RollbackToRc14
+```
+
+## 8. Out-of-Scope / Preserved
+
+- Production RC15 (`PID 22292`), RC14, existing sessions, memory, credentials, DPAPI key, signed Guardian v0.1.0, Mac CORE (`rc10-b40d744`): **untouched**.
 - Windows Gemini / Antigravity connection repair & Helium HOLD release: **not started**.
 - Subagents, Qwen, additional billing: **not used**.

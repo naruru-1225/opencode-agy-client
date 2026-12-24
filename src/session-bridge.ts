@@ -12,9 +12,10 @@ import {
 import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGeminiApiKey, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
-import type { CombinedReviewDecision } from "./guardian-runtime.js";
+import type { AntigravityReviewStatus, CombinedReviewDecision } from "./guardian-runtime.js";
 import {
   classifyOperationKind,
+  computeOperationSnapshotDigest,
   evaluateOperationReviewDecision,
   inferOperationSensitivity,
   type CoreOperationReviewClient,
@@ -692,6 +693,8 @@ export class AgySessionBridge {
   }
   /** Optional hook wrapping CORE RC10 `operation.review` for isolated tests or custom policies. */
   public operationReviewHook?: (req: OperationReviewSnapshot) => Promise<OperationReviewCombinedDecision>;
+  /** Optional resolver supplying a proven Antigravity internal review verdict for the exact operation snapshot. */
+  public antigravityReviewResolver?: (req: OperationReviewSnapshot) => AntigravityReviewStatus | Promise<AntigravityReviewStatus>;
   public setCoreMemoryClient(client: CoreSharedMemoryClient | undefined): void {
     this.coreMemoryClient = client;
     if (client && !this.coreMemoryOutbox) this.coreMemoryOutbox = new CoreMemoryOutbox(this.ctx.storage);
@@ -1819,42 +1822,67 @@ export class AgySessionBridge {
         async () => {
           if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
           if (this.coreOperationReviewClient || this.operationReviewHook) {
-            const inputRec = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput)
-              ? effectiveInput as Record<string, unknown>
-              : undefined;
-            const rawCmd = typeof inputRec?.CommandLine === "string"
-              ? inputRec.CommandLine.trim()
-              : typeof inputRec?.command === "string"
-                ? inputRec.command.trim()
-                : "";
-            const commandText = rawCmd || `${effectiveName} ${assertionResources.join(" ")}`.trim();
-            const targetRef = (assertionResources[0] ?? effectiveName).slice(0, 256);
-            const operationKind = classifyOperationKind({
-              action: mappedAction,
-              toolName: effectiveName,
-              command: rawCmd || undefined,
-              rawKind,
-            });
-            const sensitivity = inferOperationSensitivity({
-              command: commandText,
-              targetRef,
-              resources: assertionResources,
-            });
-            const reviewSnapshot: OperationReviewSnapshot = {
-              sessionID: s.sessionID,
-              acpSessionId,
-              ...(toolCallId ? { toolCallId } : {}),
-              toolName: effectiveName,
-              action: mappedAction,
-              operationKind,
-              userRequest: scrubSecrets(title).slice(0, 512),
-              command: scrubSecrets(commandText).slice(0, 4096),
-              targetRef: scrubSecrets(targetRef),
-              targetRevision: `dig-${requestDigest.slice(0, 16)}`,
-              cwd: s.cwd,
-              policyRevision,
-              sensitivity,
+            const buildReviewSnapshot = (): OperationReviewSnapshot => {
+              const inputRec = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput)
+                ? effectiveInput as Record<string, unknown>
+                : undefined;
+              const rawCmd = typeof inputRec?.CommandLine === "string"
+                ? inputRec.CommandLine.trim()
+                : typeof inputRec?.command === "string"
+                  ? inputRec.command.trim()
+                  : "";
+              const commandText = rawCmd || `${effectiveName} ${assertionResources.join(" ")}`.trim();
+              const targetRef = (assertionResources[0] ?? effectiveName).slice(0, 256);
+              const operationKind = classifyOperationKind({
+                action: mappedAction,
+                toolName: effectiveName,
+                command: rawCmd || undefined,
+                rawKind,
+              });
+              const sensitivity = inferOperationSensitivity({
+                command: commandText,
+                targetRef,
+                resources: assertionResources,
+              });
+              return {
+                sessionID: s.sessionID,
+                acpSessionId,
+                ...(toolCallId ? { toolCallId } : {}),
+                toolName: effectiveName,
+                action: mappedAction,
+                operationKind,
+                userRequest: scrubSecrets(title).slice(0, 512),
+                command: scrubSecrets(commandText).slice(0, 4096),
+                targetRef: scrubSecrets(targetRef),
+                targetRevision: `dig-${requestDigest.slice(0, 16)}`,
+                cwd: s.cwd,
+                policyRevision,
+                sensitivity,
+              };
             };
+            const reviewSnapshot = buildReviewSnapshot();
+            const reviewedDigest = computeOperationSnapshotDigest(reviewSnapshot);
+            const requiresHumanApproval =
+              reviewSnapshot.operationKind === "delete" ||
+              reviewSnapshot.operationKind === "move" ||
+              hasWarning ||
+              reviewSnapshot.sensitivity === "secret" ||
+              reviewSnapshot.sensitivity === "unknown";
+            // True ONLY when a matching host `permission.asked` prompt was bound to this exact request
+            // (nonce + requestDigest + policyRevision + action + resources) before `assert()` resolved.
+            // Auto-allow rule resolution without a host prompt NEVER satisfies mandatory human approval.
+            const humanApproved = Boolean(entry.requestID);
+            let antigravityReview: AntigravityReviewStatus = "unavailable";
+            if (this.antigravityReviewResolver) {
+              try {
+                const resolved = await this.antigravityReviewResolver(reviewSnapshot);
+                if (resolved === "allow" || resolved === "deny" || resolved === "unavailable") {
+                  antigravityReview = resolved;
+                }
+              } catch {
+                antigravityReview = "unavailable";
+              }
+            }
             const callKey = `${s.sessionID}:${acpSessionId}:${toolCallId ?? requestDigest}`;
             const ledger = this.coreOperationReviewClient?.ledger;
             if (ledger && !ledger.beginCall(callKey)) {
@@ -1869,23 +1897,34 @@ export class AgySessionBridge {
                 markConsumed = opVerdict.decision === "allow";
               } else if (this.coreOperationReviewClient) {
                 const { response, ticket } = await this.coreOperationReviewClient.review(reviewSnapshot);
-                if (!isApprovalCurrent()) {
+                if (!isApprovalCurrent() || computeOperationSnapshotDigest(buildReviewSnapshot()) !== reviewedDigest) {
                   this.coreOperationReviewClient.ledger.revokeTicket(ticket.ticketId);
                   finish({ outcome: "cancelled" });
                   return;
                 }
                 opVerdict = evaluateOperationReviewDecision({
-                  hostEffect: "allow", // ctx.permission.assert() already succeeded
-                  antigravityReview: "unavailable",
+                  hostEffect: "allow", // ctx.permission.assert() resolved without throwing
+                  antigravityReview,
                   coreReview: response,
-                  requiresHumanApproval: false,
-                  humanApproved: true,
+                  requiresHumanApproval,
+                  humanApproved,
                 });
                 if (opVerdict.decision === "allow") {
-                  const consumed = this.coreOperationReviewClient.ledger.consumeTicket(ticket.ticketId, reviewSnapshot);
-                  if (consumed.ok === false) {
-                    opVerdict = { decision: "deny", reasonCode: consumed.reason };
+                  const usedCoreAllow =
+                    opVerdict.reasonCode === "core_operation_review_passed" ||
+                    opVerdict.reasonCode === "both_reviews_passed";
+                  if (usedCoreAllow) {
+                    const currentSnapshot = buildReviewSnapshot();
+                    const consumed = this.coreOperationReviewClient.ledger.consumeTicket(ticket.ticketId, currentSnapshot);
+                    if (consumed.ok === false) {
+                      opVerdict = { decision: "deny", reasonCode: consumed.reason };
+                    } else {
+                      markConsumed = true;
+                    }
                   } else {
+                    // OR-rule allow via verified Antigravity internal review while CORE was degraded:
+                    // revoke the unused degraded ticket so it cannot be replayed, and mark callKey consumed.
+                    this.coreOperationReviewClient.ledger.revokeTicket(ticket.ticketId);
                     markConsumed = true;
                   }
                 }
@@ -1897,7 +1936,10 @@ export class AgySessionBridge {
             } finally {
               ledger?.endCall(callKey, markConsumed);
             }
-            if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
+            if (!isApprovalCurrent() || computeOperationSnapshotDigest(buildReviewSnapshot()) !== reviewedDigest) {
+              finish({ outcome: "cancelled" });
+              return;
+            }
             if (opVerdict.decision !== "allow") {
               if (s.activeTurn) {
                 (s.deniedPermissionFingerprintsInUserTurn ??= new Set()).add(denialFingerprint);

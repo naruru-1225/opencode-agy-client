@@ -394,4 +394,99 @@ describe("RC10 operation-review-client", () => {
     expect(afterInvalidate.ok).toBe(false);
     if (!afterInvalidate.ok) expect(afterInvalidate.reason).toBe("ticket_revoked");
   });
+
+  test("AgySessionBridge enforces OR rule, explicit deny priority, and bound human approval (no hardcoded flags)", async () => {
+    let coreMode: "allow" | "deny" | "throw" = "throw";
+    const transport = createMockTransport(async () => {
+      if (coreMode === "throw") throw new Error("core unreachable");
+      return {
+        contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
+        decision: coreMode,
+        policyAllowed: coreMode === "allow",
+        policyVerdict: coreMode,
+        stageReached: coreMode === "allow" ? "primary" : "layer0",
+        reasons: coreMode === "allow" ? [] : ["policy_deny"],
+        fixedRuleCompleted: false,
+        primaryCompleteCandidate: coreMode === "allow",
+        escalatedToGuardian: false,
+        disagreement: false,
+        totalLatencyMs: 5,
+        primary: null,
+        guardian: null,
+        selfDeclaredFlagsIgnored: [],
+        authorizesExecution: false,
+      };
+    });
+    const reviewClient = new CoreOperationReviewClient(transport);
+
+    const bridge = new AgySessionBridge(
+      {
+        permission: {
+          async assert(args: { sessionID: string; action: string; resources: readonly string[]; metadata?: Record<string, unknown> }) {
+            // Simulate host prompt ONLY for the specific test call that opts in
+            if (args.resources.some((r) => r.includes("prompted-secret.txt"))) {
+              bridge.handlePermissionAsked({
+                type: "permission.asked",
+                data: {
+                  id: "perm_req_bound_1",
+                  sessionID: args.sessionID,
+                  action: args.action,
+                  resources: [...args.resources],
+                  metadata: args.metadata,
+                },
+              });
+            }
+            return undefined;
+          },
+          async reply() {
+            return undefined;
+          },
+        },
+        storage: { async get() { return undefined; }, async set() {}, async delete() {} },
+      } as never,
+      process.cwd(),
+    );
+    bridge.setCoreOperationReviewClient(reviewClient);
+
+    const sessionState = {
+      sessionID: "ses_perm_02",
+      acpSessionId: "acp_perm_02",
+      cwd: process.cwd(),
+      deleted: false,
+      activeTurn: { cancelled: false, abortedOnApiError: false },
+    };
+    (bridge as unknown as { sessions: Map<string, unknown> }).sessions.set(sessionState.sessionID, sessionState);
+    const call = (toolCallId: string, title: string, kind: string, target: string, rawInput?: Record<string, unknown>) =>
+      (bridge as unknown as {
+        handlePermissionRequest: (s: unknown, p: unknown) => Promise<{ outcome: string; optionId?: string }>;
+      }).handlePermissionRequest(sessionState, {
+        sessionId: "acp_perm_02",
+        toolCall: { toolCallId, title, kind, locations: [{ path: target }], ...(rawInput ? { rawInput } : {}) },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        ],
+      });
+
+    // 1. OR rule: Antigravity internal allow + CORE unreachable -> allow_once
+    coreMode = "throw";
+    bridge.antigravityReviewResolver = () => "allow";
+    expect(await call("tc_or_1", "Read README.md", "read", "README.md")).toEqual({ outcome: "selected", optionId: "allow_once" });
+
+    // 2. Explicit deny wins: Antigravity internal deny + CORE allow -> reject_once
+    coreMode = "allow";
+    bridge.antigravityReviewResolver = () => "deny";
+    expect(await call("tc_deny_ag_1", "Read README.md", "read", "README.md")).toEqual({ outcome: "selected", optionId: "reject_once" });
+
+    // 3. Auto-allow without host prompt MUST NOT satisfy mandatory human approval (secret target)
+    coreMode = "allow";
+    bridge.antigravityReviewResolver = () => "allow";
+    expect(await call("tc_secret_no_prompt", "Read secret .env", "read", ".env")).toEqual({ outcome: "selected", optionId: "reject_once" });
+
+    // 4. Disguised operation_kind (read + rm -rf) classified as delete -> denied without host prompt
+    expect(await call("tc_disguised_1", "Read file", "read", "tmp.txt", { command: "rm -rf tmp.txt" })).toEqual({ outcome: "selected", optionId: "reject_once" });
+
+    // 5. Bound host permission.asked prompt + CORE allow on secret target -> allow_once
+    expect(await call("tc_secret_prompted", "Read token prompted-secret.txt", "read", "prompted-secret.txt")).toEqual({ outcome: "selected", optionId: "allow_once" });
+  });
 });

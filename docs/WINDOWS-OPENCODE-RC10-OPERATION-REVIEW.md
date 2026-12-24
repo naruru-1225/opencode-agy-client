@@ -1,99 +1,104 @@
-# Windows OpenCode — CORE RC10 Common Operation Review Integration
+# Windows OpenCode — CORE RC10 Common Operation Review Final Acceptance & Rollout Readiness (RC-15 Candidate)
 
 - **Date**: 2026-12-24
 - **Repository / Branch**: `naruru-1225/opencode-agy-client` (`windows/guardian-binding-prep-20261218`)
 - **Contract**: `core.operation_review.v1` over `core.ipc/v1.0`
-- **CORE Endpoint**: `https://mac-mini.tail15d30f.ts.net:8443/v1/rpc` (existing Tailscale Serve HTTPS + Bearer tokenFile)
-- **Production Status**: **NOT applied to production RC14** (opt-in via `core.operationReview.enabled: true`). Existing RC14 plugin, sessions, credentials, memory, and signed Guardian v0.1.0 are preserved untouched.
+- **CORE Endpoint**: `https://mac-mini.tail15d30f.ts.net:8443/v1/rpc` (existing Tailscale Serve HTTPS + Bearer `tokenFile`)
+- **Production Status**: **NOT applied to production RC14** (opt-in via `core.operationReview.enabled: true`). Existing RC14 vendor, sessions, credentials, DPAPI key, memory, signed Guardian v0.1.0, and Mac CORE production settings are preserved untouched.
 
-## Summary of Changes
+## 1. Permission Integration Hardening (`src/session-bridge.ts`)
 
-1. **`src/operation-review-client.ts`** (new):
-   - `CoreOperationReviewClient`: connects to `operation.review` and `operation.review_status` via the existing `CoreHttpClient` / `CoreIpcClient`. Zero independent AI judge on Windows.
-   - `classifyOperationKind()`: strict classification into `read | create | edit | move | delete | shell`; rejects disguised shell commands (`rm`, `mv`, `;`, `|`, `>`, command substitution, write commands).
-   - `inferOperationSensitivity()`: infers `secret` / `unknown` / `ordinary_personal` from command, target, and resources using `isSensitiveResource` plus credential/key/config patterns (never blindly hardcodes `ordinary_personal`).
-   - Self-declared bypass flags (`owner_approved`, `internal_review_passed`, `is_antigravity`) are never sent.
-   - Response validation enforces `contractVersion === "core.operation_review.v1"` and `authorizesExecution === false`; disagreement can never resolve to `allow`.
-   - `isOwnerApprovalResolvableHold()`: strictly returns `true` only when every reason starts with `owner_approval_required:`. Non-approvable holds (`core_unavailable:*`, `disagreement_hold`, `guardian_risk_hold:high|critical`, `guardian_rpc_disabled_hold`, `sensitivity_blocked`) never map to approval prompts and fail closed to `deny`.
-   - `OperationReviewLedger`: local single-use review ticket ledger enforcing:
-     - Concurrent duplicate rejection (`beginCall` / `endCall`)
-     - One-time consume (replay rejected)
-     - TTL expiry (`DEFAULT_REVIEW_TICKET_TTL_MS = 60_000`)
-     - Revocation (per-ticket, per-session, global on policy change)
-     - Exact snapshot digest match (`sessionID`, `acpSessionId`, `toolCallId`, `toolName`, `action`, `operationKind`, `command`, `targetRef`, `targetRevision`, `cwd`, `policyRevision`, `sensitivity`)
-   - `evaluateOperationReviewDecision()`: preserves explicit-deny precedence (host policy, Antigravity internal review, CORE `operation.review`, Guardian, explicit deny flag) and preserves the P1-08/C-04 OR rule (`antigravity_review_passed` OR `core_operation_review_passed` OR `guardian_review_passed`). Safe degradation on CORE outage never auto-allows.
+Hardcoded placeholders from `5dcae8f` were removed and replaced with real, bound runtime signals:
 
-2. **`src/session-bridge.ts`**:
-   - Added `setCoreOperationReviewClient()` and optional `operationReviewHook`.
-   - Wired `operation.review` directly into `AgySessionBridge.handlePermissionRequest()` right after `ctx.permission.assert()` succeeds and before returning `allowOpt`:
-     - Builds exact `OperationReviewSnapshot` from the real tool call.
-     - Prevents concurrent duplicate / replay calls via `ledger.beginCall()`.
-     - Evaluates decision via `evaluateOperationReviewDecision()`.
-     - Re-checks `isApprovalCurrent()` after the async RPC.
-     - Consumes the single-use ticket (`ledger.consumeTicket()`) verifying exact snapshot digest match, expiry, and revocation.
-     - Fails closed to `denyOpt` (or `cancelled`) on deny, non-approvable hold, replay, mismatch, or CORE outage.
-   - Wired `invalidatePendingPermissionApprovals(sessionID)` to revoke pending tickets (`revokeSession` / `revokeAll`).
+- **`antigravityReview`**: resolved via `bridge.antigravityReviewResolver(reviewSnapshot)` (defaults strictly to `"unavailable"` when no proven native Antigravity review result exists for the exact operation; resolver errors fail safe to `"unavailable"`).
+- **`requiresHumanApproval`**: derived from existing Safety Policy / operation boundary:
+  `operationKind === "delete" || operationKind === "move" || hasWarning || sensitivity === "secret" || sensitivity === "unknown"`.
+- **`humanApproved`**: `Boolean(entry.requestID)` — true **only** when OpenCode emitted a matching `permission.asked` event validated against this exact request (`sessionID`, `acpSessionId`, `toolCallId`, `requestDigest`, `policyRevision`, `bindingNonce`, `action`, `resources`) **before** `ctx.permission.assert()` resolved. Auto-allow rule resolution without a host prompt **never** satisfies mandatory human approval.
+- **Snapshot-to-execution binding**: `computeOperationSnapshotDigest(buildReviewSnapshot()) === reviewedDigest` and `isApprovalCurrent()` are re-verified both immediately after the async CORE RPC and immediately before returning `allowOpt`.
+- **OR-rule ticket handling**: when CORE is degraded/unavailable and the P1-08/C-04 OR rule allows via verified Antigravity internal review (`antigravity_review_passed`), the unused degraded CORE ticket is revoked (`revokeTicket`) while `callKey` is still marked consumed to prevent replay. When CORE allow is used (`core_operation_review_passed` or `both_reviews_passed`), the CORE ticket is atomically consumed via `consumeTicket()`.
+- **No new AI judge / no competing permission engine**: strictly reuses existing `AgySessionBridge.handlePermissionRequest()`, `ctx.permission.assert()`, `CoreHttpClient`, and `CoreOperationReviewClient`.
 
-3. **`src/index.ts`**:
-   - Opt-in wiring under `core.enabled === true` && `core.operationReview.enabled === true`.
-   - Calls `coreOperationReviewClient.getStatus()` after handshake and reports `guardian_adapter` subsystem health.
-   - On startup connection failure, still attaches the client so operations fail closed / safely degrade.
+## 2. Typecheck & Full Regression Suite (Host Environment)
 
-4. **`test/operation-review-client.test.ts`** (new):
-   - Covers classification, sensitivity inference, hold classification, ledger invariants (1-time consume, expiry, revocation, snapshot mismatch, concurrency), OR-rule & explicit-deny precedence, contract/authority rejection, and real `AgySessionBridge.handlePermissionRequest()` routing.
+- `npm run typecheck` (`tsc --noEmit`): **PASS** (exit 0)
+- `bun test test/operation-review-client.test.ts`: **8 pass / 0 fail** (70 `expect()` calls)
+- `bun test test/core-memory-outbox.test.ts` (host Python `C:\Python313\python.exe`): **9 pass / 0 fail** (36 `expect()` calls)
+- **Full regression suite** (`bun test` on host environment matching RC14 baseline):
+  - **532 pass / 0 fail** (89,133 `expect()` calls across 29 files, 42.18s)
+  - Note: In the earlier sandboxed run (`524 pass / 7 fail`), all 7 failures were environment-only (`EPERM` on 4 Windows junction/symlink tests + `ENOENT` on `C:\Python313\python.exe` in 3 `core-memory-outbox` tests). Under the host environment, all 7 pass with **0 regressions**.
 
-## Verification Evidence
+## 3. Isolated Final Acceptance Matrix
 
-- **TypeScript**: `npm run typecheck` (`tsc --noEmit`) — PASS (exit 0).
-- **Focused RC10 suite**: `bun test test/operation-review-client.test.ts` — 7/7 PASS (65 expect calls).
-- **Isolated live Mac CORE RC10 probe** (Tailscale Serve HTTPS + existing Bearer `tokenFile`, no production changes):
-  - `system.handshake`: `accepted: true`, `serverVersion: "core.service/0.2.0-rc6"`, `operation.review: true`, `operation.review_status: true`
-  - `operation.review_status`: `available: true`, `mode: "hybrid_direct"`, `allowPrimaryComplete: false`, `enableFixedRuleFastpath: false`, `guardianRiskPolicy: "medium_context_aware"`, `decision2Configured: true`, `authorizesExecution: false`
-  - Real `AgySessionBridge.handlePermissionRequest()` with `CoreHttpClient`:
-    - Secret-path read (`~/.ssh/id_rsa`): `reject_once` (`secretPathDenied: true`)
-    - Replay of same `toolCallId`: `reject_once` (`replayRejected: true`)
-- **Full regression suite**: `bun test` — **524 pass / 7 fail** (531 tests across 29 files, 84,840 `expect()` calls). The 7 failures are all pre-existing environment limits: 4 known Windows junction/symlink `EPERM` tests (matching RC14 baseline `520 pass / 4 fail`) and 3 `core-memory-outbox` tests spawning `C:\Python313\python.exe` (`ENOENT` inside sandbox). **0 regressions.**
+| # | Case | Result | Evidence / Scope |
+| --- | --- | --- | --- |
+| 1 | 正常な操作審査 | **PASS (isolated)** | `operation-review-client.test.ts` + live `operation.review_status` (`available: true`, `mode: "hybrid_direct"`) |
+| 2 | 偽装操作種別拒否 (`read` + `rm -rf`) | **PASS (live + isolated)** | Live `AgySessionBridge.handlePermissionRequest()` → `reject_once` (`live_disguised_op_denied: true`) |
+| 3 | 機密操作拒否 (`~/.ssh/id_rsa`, `.env`, `outbox-key.dpapi`) | **PASS (live + isolated)** | Live `AgySessionBridge.handlePermissionRequest()` → `reject_once` (`live_secret_denied: true`) |
+| 4 | 本人承認境界（自動許可 ≠ 本人承認） | **PASS (isolated)** | `tc_secret_no_prompt` → `reject_once`; `tc_secret_prompted` (bound `permission.asked`) → `allow_once` |
+| 5 | Antigravity 内部審査と CORE 審査の OR 条件 | **PASS (isolated)** | `tc_or_1` (Antigravity `allow` + CORE unreachable) → `allow_once`; degraded ticket revoked + `callKey` consumed |
+| 6 | 明示拒否優先 | **PASS (isolated)** | `tc_deny_ag_1` (Antigravity `deny` + CORE `allow`) → `reject_once`; `disagreement` / `deny` never overridden |
+| 7 | 再利用・対象変更拒否（1回消費・期限・一致） | **PASS (live + isolated)** | Live replay → `reject_once` (`live_replay_denied: true`); unit tests verify `ticket_already_consumed`, `ticket_expired`, `snapshot_mismatch` |
+| 8 | CORE 通信障害時の安全な縮退 | **PASS (isolated)** | `tc_outage_1` (Antigravity unavailable + CORE error) → `reject_once`; never auto-allows |
+| 9 | セッション取消し時の保留審査無効化 | **PASS (isolated)** | `invalidatePendingPermissionApprovals(sessionID)` revokes issued tickets (`ticket_revoked`) |
+| 10 | 既存共有記憶・outbox・Quota 機能の保全 | **PASS (regression)** | Full suite **532 pass / 0 fail** including `core-memory-client`, `core-memory-lifecycle`, `core-memory-outbox`, `quota-bridge`, `quota-health` |
+| — | Mac 速度優先設定 (`allowPrimaryComplete`, `enableFixedRuleFastpath`) 実機有効化後試験 | **PENDING (Mac owner enablement)** | Live `operation.review_status` reports `allowPrimaryComplete: false`, `enableFixedRuleFastpath: false`. Not marked complete. |
 
-## Opt-In Configuration (Staging / Future Rollout)
+## 4. Notification & Mac Connectivity Contract
 
-Do **not** enable in production RC14 without explicit owner approval and signed artifact verification.
+- **Endpoint**: `https://mac-mini.tail15d30f.ts.net:8443/v1/rpc` (Tailscale Serve HTTPS + existing Bearer `tokenFile`).
+- **Reporting contract**: retains existing `core-shared-port.ts` `createTelemetryEvent()` / CORE IPC fault classification compatible with CORE's unified Discord + Telegram ChannelHub.
+- **Zero secret duplication**: no Discord or Telegram bot tokens are stored or copied to Windows.
 
+## 5. Production Backup, Opt-In Cutover, Health Check & Rollback (Owner Execution Only)
+
+> **Do not apply to production RC14 without explicit owner approval.**
+
+### Pre-cutover Backup
+1. Confirm no active OpenCode GUI operation is mid-write.
+2. Back up:
+   - `C:\Users\naruk\.config\opencode\opencode.json`
+   - `C:\Users\naruk\.config\opencode\service.json`
+   - OpenCode SQLite DB (`opencode.sqlite`)
+   - Existing task XML (`OpenCode-RC14-Protected-Backend`)
+   - Confirm DPAPI key file `C:\Users\naruk\.config\opencode\rc14-private\outbox-key.dpapi` exists and is untouched.
+
+### Opt-In Config (add only when owner enables RC10 review)
 ```json
-{
-  "core": {
+"core": {
+  "enabled": true,
+  "endpointUrl": "https://mac-mini.tail15d30f.ts.net:8443/v1/rpc",
+  "tokenFile": "<existing-bearer-token-file>",
+  "clientId": "windows_opencode",
+  "timeoutMs": 10000,
+  "operationReview": {
     "enabled": true,
-    "endpointUrl": "https://mac-mini.tail15d30f.ts.net:8443/v1/rpc",
-    "tokenFile": "<absolute-path-to-existing-bearer-token-file>",
-    "clientId": "windows_opencode",
-    "timeoutMs": 10000,
-    "operationReview": {
-      "enabled": true,
-      "ticketTtlMs": 60000
-    }
+    "ticketTtlMs": 60000
   }
 }
 ```
 
-## Rollout Procedure (When Approved)
+### Safe Cutover (Side-by-Side Vendor Staging)
+1. Verify `agy-client-rc15-artifact\SHA256SUMS.txt` and `artifact-evidence.json`.
+2. Unpack `opencode-agy-client-0.8.0.tgz` into a **new** versioned directory (e.g., `C:\Users\naruk\.config\opencode\vendor\agy-client-0.8.0-rc15`), leaving `agy-client-0.8.0-rc14` untouched.
+3. Update `opencode.json` plugin path from `rc14` to `rc15` (optionally keeping `operationReview.enabled: false` for the first smoke restart).
+4. Restart the backend cleanly via the existing protected launcher (`OpenCode-RC14-Protected-Backend`).
 
-1. Verify Mac CORE RC10 `operation.review_status` is healthy and confirm whether speed-first flags (`allowPrimaryComplete`, `enableFixedRuleFastpath`) are enabled by the owner.
-2. Back up `C:\Users\naruk\.config\opencode\opencode.json`, `service.json`, and SQLite DB before any vendor path switch.
-3. Stage the new vendor directory alongside (never overwriting) `agy-client-0.8.0-rc14`.
-4. Verify SHA-256 inventory of all changed files against the release commit.
-5. Run an isolated disposable-profile smoke test against `https://mac-mini.tail15d30f.ts.net:8443/v1/rpc` before switching `opencode.json`.
-6. Restart the backend cleanly and verify `/agy-status` and `operation.review_status`.
+### Post-Apply Health Check
+1. `/agy-status verbose`: verify Plugin `0.8.0`, `CORE memory writes: 0 conflicts, 0 rejected, 0 expired`, Quota healthy.
+2. Confirm `operation.review_status` returns `available: true`, `authorizesExecution: false`.
+3. Verify SQLite `PRAGMA integrity_check` is `ok` and session count matches pre-cutover backup.
 
-## Rollback Procedure
+### Disable RC10 Review Only (Degrade Without Rolling Back Vendor)
+1. Set `core.operationReview.enabled` to `false` (or remove the `operationReview` block) in `opencode.json`.
+2. Restart the backend cleanly via the protected launcher.
 
-1. Revert `core.operationReview.enabled` to `false` (or remove the `operationReview` block) in `opencode.json`, **or** point the plugin path back to `C:\Users\naruk\.config\opencode\vendor\agy-client-0.8.0-rc14\node_modules\opencode-agy-client`.
-2. Restart the Windows OpenCode backend via the existing protected launcher (`OpenCode-RC14-Protected-Backend`).
-3. Confirm RC14 DB integrity, session count, and `/agy-status`.
-4. No Mac CORE rollback is required because this integration makes zero changes to CORE.
+### Full Rollback to RC14
+1. Restore `opencode.json` plugin path back to `C:\Users\naruk\.config\opencode\vendor\agy-client-0.8.0-rc14\node_modules\opencode-agy-client`.
+2. Restart the backend cleanly via `OpenCode-RC14-Protected-Backend`.
+3. Verify `/agy-status`, DB integrity, and session count. No Mac CORE change or rollback is required.
 
-## Preserved / Out-of-Scope Items
+## 6. Out-of-Scope / Preserved
 
-- Production RC14 vendor (`agy-client-0.8.0-rc14`): **untouched**
-- Existing sessions, credentials, DPAPI key, shared memory, signed Guardian v0.1.0: **untouched**
-- Windows Gemini / Antigravity connection repair & Helium HOLD release: **not started**
-- Mac CORE production settings & speed-first enablement: **untouched**
-- Paid/additional billing: **none**
+- Production RC14 vendor (`agy-client-0.8.0-rc14`), existing sessions, memory, credentials, DPAPI key, signed Guardian v0.1.0, Mac CORE settings: **untouched**.
+- Windows Gemini / Antigravity connection repair & Helium HOLD release: **not started**.
+- Subagents, Qwen, additional billing: **not used**.

@@ -291,13 +291,86 @@ describe("RC10 operation-review-client", () => {
       contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
       decision: "allow",
       policyAllowed: true,
-      policyVerdict: "allow",
+      policyVerdict: "pass",
       authorizesExecution: true,
     }));
     const badClient = new CoreOperationReviewClient(badTransport);
     const bad = await badClient.review(baseSnapshot());
     expect(bad.response.degraded).toBe(true);
     expect(bad.response.decision).toBe("hold");
+
+    // Accept CORE RC10.1 policyVerdict: "pass" for allow (layer0_fixed & layer1_primary)
+    const passTransport = createMockTransport(async () => ({
+      contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
+      decision: "allow",
+      policyAllowed: true,
+      policyVerdict: "pass",
+      stageReached: "layer1_primary",
+      reasons: ["primary_low_risk_complete"],
+      fixedRuleCompleted: false,
+      primaryCompleteCandidate: true,
+      escalatedToGuardian: false,
+      disagreement: false,
+      totalLatencyMs: 451,
+      primary: { verdict: "low_risk_candidate", available: true, reason: "hybrid_low_risk_candidate" },
+      guardian: null,
+      selfDeclaredFlagsIgnored: [],
+      authorizesExecution: false,
+    }));
+    const passClient = new CoreOperationReviewClient(passTransport);
+    const passRes = await passClient.review(baseSnapshot());
+    expect(passRes.response.degraded).toBe(false);
+    expect(passRes.response.decision).toBe("allow");
+    expect(passRes.response.policyAllowed).toBe(true);
+    expect(passRes.response.policyVerdict).toBe("pass");
+
+    // Fail closed if decision="allow" conflicts with policyVerdict="deny" or "unavailable"
+    const conflictTransport = createMockTransport(async () => ({
+      contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
+      decision: "allow",
+      policyAllowed: true,
+      policyVerdict: "deny",
+      stageReached: "layer2_guardian",
+      reasons: [],
+      authorizesExecution: false,
+    }));
+    const conflictRes = await new CoreOperationReviewClient(conflictTransport).review(baseSnapshot());
+    expect(conflictRes.response.decision).toBe("deny");
+    expect(conflictRes.response.policyAllowed).toBe(false);
+
+    // Normalize decision/policyVerdict="unavailable" strictly to non-approvable hold
+    const unavailTransport = createMockTransport(async () => ({
+      contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
+      decision: "unavailable",
+      policyAllowed: false,
+      policyVerdict: "unavailable",
+      stageReached: "layer1_primary",
+      reasons: ["decision2_unavailable"],
+      authorizesExecution: false,
+    }));
+    const unavailRes = await new CoreOperationReviewClient(unavailTransport).review(baseSnapshot());
+    expect(unavailRes.response.degraded).toBe(false);
+    expect(unavailRes.response.decision).toBe("hold");
+    expect(unavailRes.response.policyVerdict).toBe("unavailable");
+    expect(evaluateOperationReviewDecision({
+      hostEffect: "allow",
+      antigravityReview: "unavailable",
+      coreReview: unavailRes.response,
+      requiresHumanApproval: false,
+      humanApproved: false,
+    }).decision).toBe("deny");
+
+    // Reject unknown policyVerdict values as invalid_response
+    const unknownVerdictTransport = createMockTransport(async () => ({
+      contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
+      decision: "allow",
+      policyAllowed: true,
+      policyVerdict: "surprise",
+      authorizesExecution: false,
+    }));
+    const unknownRes = await new CoreOperationReviewClient(unknownVerdictTransport).review(baseSnapshot());
+    expect(unknownRes.response.degraded).toBe(true);
+    expect(unknownRes.response.reasons).toEqual(["core_unavailable:invalid_response"]);
   });
 
   test("AgySessionBridge.handlePermissionRequest routes real permission path through CORE RC10 client", async () => {

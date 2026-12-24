@@ -40,6 +40,7 @@ export type OperationSensitivity =
   | "unknown";
 
 export type OperationReviewDecision = "allow" | "hold" | "deny";
+export type CoreOperationReviewPolicyVerdict = "pass" | "allow" | "hold" | "deny" | "unavailable";
 
 export interface CoreOperationReviewPrimaryResult {
   readonly verdict: string;
@@ -66,7 +67,7 @@ export interface CoreOperationReviewResponse {
   readonly contractVersion: typeof OPERATION_REVIEW_CONTRACT_VERSION;
   readonly decision: OperationReviewDecision;
   readonly policyAllowed: boolean;
-  readonly policyVerdict: OperationReviewDecision;
+  readonly policyVerdict: CoreOperationReviewPolicyVerdict;
   readonly stageReached: string;
   readonly reasons: readonly string[];
   readonly fixedRuleCompleted: boolean;
@@ -326,7 +327,23 @@ function degradedResponse(reason: string): CoreOperationReviewResponse {
 }
 
 function validateDecision(value: unknown): OperationReviewDecision | undefined {
-  return value === "allow" || value === "hold" || value === "deny" ? value : undefined;
+  if (value === "allow" || value === "hold" || value === "deny") return value;
+  // CORE RC10.1 contract also allows decision="unavailable"; normalize strictly to non-approvable "hold".
+  if (value === "unavailable") return "hold";
+  return undefined;
+}
+
+function validatePolicyVerdict(value: unknown): CoreOperationReviewPolicyVerdict | undefined {
+  if (
+    value === "pass" ||
+    value === "allow" ||
+    value === "hold" ||
+    value === "deny" ||
+    value === "unavailable"
+  ) {
+    return value;
+  }
+  return undefined;
 }
 
 function parseOperationReviewResponse(raw: unknown): CoreOperationReviewResponse | undefined {
@@ -335,7 +352,7 @@ function parseOperationReviewResponse(raw: unknown): CoreOperationReviewResponse
   if (r.contractVersion !== OPERATION_REVIEW_CONTRACT_VERSION) return undefined;
   if (r.authorizesExecution !== false) return undefined;
   const decision = validateDecision(r.decision);
-  const policyVerdict = validateDecision(r.policyVerdict);
+  const policyVerdict = validatePolicyVerdict(r.policyVerdict);
   if (!decision || !policyVerdict) return undefined;
   if (typeof r.policyAllowed !== "boolean") return undefined;
 
@@ -382,9 +399,13 @@ function parseOperationReviewResponse(raw: unknown): CoreOperationReviewResponse
       })
     : null;
 
-  // Fail-closed: if server claims allow without policyAllowed, treat as deny.
+  // Fail-closed: only allow when server explicitly reports policyAllowed=true
+  // AND a passing policyVerdict ("pass" per CORE RC10.1 or legacy "allow").
+  const policyVerdictAllows = policyVerdict === "pass" || policyVerdict === "allow";
   const effectiveDecision: OperationReviewDecision =
-    decision === "allow" && r.policyAllowed !== true ? "deny" : decision;
+    decision === "allow" && (r.policyAllowed !== true || !policyVerdictAllows)
+      ? "deny"
+      : decision;
 
   // Fail-closed: disagreement can never be an allow.
   const disagreement = Boolean(r.disagreement);
@@ -394,7 +415,7 @@ function parseOperationReviewResponse(raw: unknown): CoreOperationReviewResponse
   return Object.freeze({
     contractVersion: OPERATION_REVIEW_CONTRACT_VERSION,
     decision: finalDecision,
-    policyAllowed: finalDecision === "allow" && r.policyAllowed === true,
+    policyAllowed: finalDecision === "allow" && r.policyAllowed === true && policyVerdictAllows,
     policyVerdict,
     stageReached: typeof r.stageReached === "string" ? r.stageReached : "unknown",
     reasons: Object.freeze(reasons),

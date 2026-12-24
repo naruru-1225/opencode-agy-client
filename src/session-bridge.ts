@@ -13,6 +13,14 @@ import { AgyNotFoundError, clearAgyQuotaCache, getLastSeenAgyQuota, hasEnvGemini
 import { buildForwardedMcpServers, normalizeCodeModeOptions, type AcpMcpServer, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost } from "./code-mode-host.js";
 import type { CombinedReviewDecision } from "./guardian-runtime.js";
+import {
+  classifyOperationKind,
+  evaluateOperationReviewDecision,
+  inferOperationSensitivity,
+  type CoreOperationReviewClient,
+  type OperationReviewCombinedDecision,
+  type OperationReviewSnapshot,
+} from "./operation-review-client.js";
 import { deriveProjectId, extractMemoryCandidatesFromTurn, type CoreSharedMemoryClient } from "./core-memory-client.js";
 import { CoreMemoryOutbox } from "./core-memory-outbox.js";
 import { isPathInsideRoot, isSensitiveResource } from "./security.mjs";
@@ -678,6 +686,12 @@ export class AgySessionBridge {
   }) => Promise<CombinedReviewDecision>;
   private coreMemoryClient?: CoreSharedMemoryClient;
   private coreMemoryOutbox?: CoreMemoryOutbox;
+  private coreOperationReviewClient?: CoreOperationReviewClient;
+  public setCoreOperationReviewClient(client: CoreOperationReviewClient | undefined): void {
+    this.coreOperationReviewClient = client;
+  }
+  /** Optional hook wrapping CORE RC10 `operation.review` for isolated tests or custom policies. */
+  public operationReviewHook?: (req: OperationReviewSnapshot) => Promise<OperationReviewCombinedDecision>;
   public setCoreMemoryClient(client: CoreSharedMemoryClient | undefined): void {
     this.coreMemoryClient = client;
     if (client && !this.coreMemoryOutbox) this.coreMemoryOutbox = new CoreMemoryOutbox(this.ctx.storage);
@@ -1804,6 +1818,95 @@ export class AgySessionBridge {
       assertP.then(
         async () => {
           if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
+          if (this.coreOperationReviewClient || this.operationReviewHook) {
+            const inputRec = effectiveInput && typeof effectiveInput === "object" && !Array.isArray(effectiveInput)
+              ? effectiveInput as Record<string, unknown>
+              : undefined;
+            const rawCmd = typeof inputRec?.CommandLine === "string"
+              ? inputRec.CommandLine.trim()
+              : typeof inputRec?.command === "string"
+                ? inputRec.command.trim()
+                : "";
+            const commandText = rawCmd || `${effectiveName} ${assertionResources.join(" ")}`.trim();
+            const targetRef = (assertionResources[0] ?? effectiveName).slice(0, 256);
+            const operationKind = classifyOperationKind({
+              action: mappedAction,
+              toolName: effectiveName,
+              command: rawCmd || undefined,
+              rawKind,
+            });
+            const sensitivity = inferOperationSensitivity({
+              command: commandText,
+              targetRef,
+              resources: assertionResources,
+            });
+            const reviewSnapshot: OperationReviewSnapshot = {
+              sessionID: s.sessionID,
+              acpSessionId,
+              ...(toolCallId ? { toolCallId } : {}),
+              toolName: effectiveName,
+              action: mappedAction,
+              operationKind,
+              userRequest: scrubSecrets(title).slice(0, 512),
+              command: scrubSecrets(commandText).slice(0, 4096),
+              targetRef: scrubSecrets(targetRef),
+              targetRevision: `dig-${requestDigest.slice(0, 16)}`,
+              cwd: s.cwd,
+              policyRevision,
+              sensitivity,
+            };
+            const callKey = `${s.sessionID}:${acpSessionId}:${toolCallId ?? requestDigest}`;
+            const ledger = this.coreOperationReviewClient?.ledger;
+            if (ledger && !ledger.beginCall(callKey)) {
+              finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
+              return;
+            }
+            let opVerdict: OperationReviewCombinedDecision;
+            let markConsumed = false;
+            try {
+              if (this.operationReviewHook) {
+                opVerdict = await this.operationReviewHook(reviewSnapshot);
+                markConsumed = opVerdict.decision === "allow";
+              } else if (this.coreOperationReviewClient) {
+                const { response, ticket } = await this.coreOperationReviewClient.review(reviewSnapshot);
+                if (!isApprovalCurrent()) {
+                  this.coreOperationReviewClient.ledger.revokeTicket(ticket.ticketId);
+                  finish({ outcome: "cancelled" });
+                  return;
+                }
+                opVerdict = evaluateOperationReviewDecision({
+                  hostEffect: "allow", // ctx.permission.assert() already succeeded
+                  antigravityReview: "unavailable",
+                  coreReview: response,
+                  requiresHumanApproval: false,
+                  humanApproved: true,
+                });
+                if (opVerdict.decision === "allow") {
+                  const consumed = this.coreOperationReviewClient.ledger.consumeTicket(ticket.ticketId, reviewSnapshot);
+                  if (consumed.ok === false) {
+                    opVerdict = { decision: "deny", reasonCode: consumed.reason };
+                  } else {
+                    markConsumed = true;
+                  }
+                }
+              } else {
+                opVerdict = { decision: "deny", reasonCode: "no_formal_review_available" };
+              }
+            } catch {
+              opVerdict = { decision: "deny", reasonCode: "core_operation_review_error" };
+            } finally {
+              ledger?.endCall(callKey, markConsumed);
+            }
+            if (!isApprovalCurrent()) { finish({ outcome: "cancelled" }); return; }
+            if (opVerdict.decision !== "allow") {
+              if (s.activeTurn) {
+                (s.deniedPermissionFingerprintsInUserTurn ??= new Set()).add(denialFingerprint);
+                if (toolCallId) (s.deniedToolCallIdsInUserTurn ??= new Set()).add(toolCallId);
+              }
+              finish(denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" });
+              return;
+            }
+          }
           if (this.guardianReviewHook) {
             let verdict: CombinedReviewDecision;
             try {
@@ -1887,6 +1990,8 @@ export class AgySessionBridge {
       ? [sessionID]
       : [...new Set([...this.sessions.keys(), ...[...this.pendingPermissions.values()].map((entry) => entry.sessionID)])];
     for (const sid of affected) this.permissionPolicyRevisions.set(sid, this.permissionPolicyRevisionFor(sid) + 1);
+    if (sessionID) this.coreOperationReviewClient?.ledger.revokeSession(sessionID);
+    else this.coreOperationReviewClient?.ledger.revokeAll();
     this.cancelPendingPermissions(sessionID);
   }
 

@@ -10,6 +10,7 @@ import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, 
 import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } from "./guardian-runtime.js";
 import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { CoreSharedMemoryClient } from "./core-memory-client.js";
+import { CoreOperationReviewClient } from "./operation-review-client.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -186,6 +187,7 @@ export default Plugin.define({
     ]);
     let coreClient: CoreHttpClient | CoreIpcClient | undefined;
     let coreMemoryClient: CoreSharedMemoryClient | undefined;
+    let coreOperationReviewClient: CoreOperationReviewClient | undefined;
     let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
     const recordHealth = (snap: SubsystemHealthSnapshot) => {
       healthSnapshots.set(snap.id, snap);
@@ -211,8 +213,27 @@ export default Plugin.define({
           ? new CoreHttpClient({ endpointUrl, tokenFile, clientId, timeoutMs })
           : new CoreIpcClient({ pythonExecutable, coreRoot, dbPath, authToken, clientId, timeoutMs });
         coreMemoryClient = new CoreSharedMemoryClient(coreClient);
+        const opRevCfg = (cRec.operationReview && typeof cRec.operationReview === "object" && !Array.isArray(cRec.operationReview))
+          ? cRec.operationReview as Record<string, unknown>
+          : undefined;
+        if (opRevCfg?.enabled === true) {
+          const ttlMs = typeof opRevCfg.ticketTtlMs === "number" && opRevCfg.ticketTtlMs > 0 ? opRevCfg.ticketTtlMs : undefined;
+          coreOperationReviewClient = new CoreOperationReviewClient(coreClient, ttlMs ? { ttlMs } : undefined);
+        }
         const hs = await coreClient.connect();
         bridge.setCoreMemoryClient(coreMemoryClient);
+        if (coreOperationReviewClient) {
+          bridge.setCoreOperationReviewClient(coreOperationReviewClient);
+          const revStatus = await coreOperationReviewClient.getStatus();
+          recordHealth({
+            id: "guardian_adapter",
+            state: revStatus.available ? "healthy" : "degraded",
+            checkedAtMs: Date.now(),
+            detail: revStatus.available
+              ? `rc10:mode=${revStatus.mode ?? "unknown"}:primary=${String(revStatus.allowPrimaryComplete)}`
+              : `rc10_degraded:${revStatus.errorCode ?? "unknown"}`,
+          });
+        }
         coreDelegationPort = createCoreIpcDelegationPort(coreClient);
         recordHealth({ id: "antigravity_acp", state: "healthy", checkedAtMs: Date.now(), detail: `core=${hs.serverVersion}` });
         const telemetryEvt = createTelemetryEvent({
@@ -236,6 +257,7 @@ export default Plugin.define({
         void buildRouterUiSnapshot({ registry: [] as readonly RouterModelRegistryEntry[] });
       } catch (err) {
         if (coreMemoryClient) bridge.setCoreMemoryClient(coreMemoryClient);
+        if (coreOperationReviewClient) bridge.setCoreOperationReviewClient(coreOperationReviewClient);
         const fault = classifyFault(err);
         bridge.addStartupWarning("core", `CORE IPC connection failed (${fault}): ${errStr(err)}`);
         recordHealth({ id: "antigravity_acp", state: "degraded", checkedAtMs: Date.now(), fault, detail: errStr(err) });

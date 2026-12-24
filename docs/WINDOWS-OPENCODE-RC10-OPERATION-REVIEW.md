@@ -97,7 +97,45 @@ Hardcoded placeholders from `5dcae8f` were removed and replaced with real, bound
 2. Restart the backend cleanly via `OpenCode-RC14-Protected-Backend`.
 3. Verify `/agy-status`, DB integrity, and session count. No Mac CORE change or rollback is required.
 
-## 6. Out-of-Scope / Preserved
+## 6. Production Wiring Final Check & RC15 Cutover Readiness
+
+- **Approved source commit / package (unchanged)**:
+  - Commit: `a66a75bfd1adac7bc1a480ec1b9bb6f80ce2aad6`
+  - Package: `F:\naruk\デスクトップ\app_dev\LLMDevelop\agy-client-rc15-artifact\opencode-agy-client-0.8.0.tgz`
+  - SHA-256: `6e756990061248a17885984872e68cee89de4fad6668a67fd754fbef6648e921` (`339,648 bytes`, `49 files`)
+- **`antigravityReviewResolver` production wiring**:
+  - `src/acp-client.ts` only confirms session mode (`currentModeId === "default"`), not a per-operation internal review verdict.
+  - Therefore `bridge.antigravityReviewResolver` is intentionally **unset** in `src/index.ts` and defaults strictly to `"unavailable"` in `src/session-bridge.ts`. Unconnected internal review is never treated as passed.
+- **Legacy `guardianReviewHook` coexistence**:
+  - `coreOperationReviewClient` and `guardianReviewHook` are sequential, non-conflicting gates in `src/session-bridge.ts`; if either denies, the operation is denied. Production uses `guardian.enabled: false` when enabling `core.operationReview.enabled: true`.
+- **Deployment & verification scripts** (under workspace `rc15-deployment\`):
+  - `switch-to-rc15.ps1`: SHA-256 & commit check, side-by-side unpack into `vendor\agy-client-0.8.0-rc15`, pre-flight GUI/backend/SQLite/DPAPI check, backup (`opencode.json`, `service.json`, `opencode.sqlite`, task XML — live DB **never** overwritten on rollback), clean stop/start via `OpenCode-RC14-Protected-Backend`, automatic rollback on failure, `-DisableOperationReviewOnly`, and `-RollbackToRc14`.
+  - `verify-rc15-core.ts`: CORE handshake, `operation.review_status` (flags `PENDING_MAC_ENABLEMENT` when Mac speed-first flags are false), Layer 0 Safety Policy denial, optional `--include-decision2-probe`, shared memory & quota capability preservation.
+- **Dry-run & isolated verification**:
+  - Real host `-DryRun` (`-EnableOperationReview`, `-DisableOperationReviewOnly`, `-RollbackToRc14`): **PASS** (`guiCount=0 cliCount=1 backendListening=True sqliteFound=True dpapiKeyExists=True`).
+  - Isolated switch / RC10-disable / simulated-failure auto-rollback test: **PASS** (`AfterSwitch opReview=True`, `AfterDisable opReview=False`, `AfterRollback opReview=False dbPreserved=True`, 49 files unpacked side-by-side).
+  - Live `verify-rc15-core.ts` (read-only, no Decision 2 probe): **`ok: true`**, `speedFirstStatus: "PENDING_MAC_ENABLEMENT"`.
+
+### Commit-Pinned Owner Commands (Not Yet Executed on Production)
+
+```powershell
+# 1) Pre-flight dry-run
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -DryRun -EnableOperationReview
+
+# 2) Production cutover (ONLY after owner approval; preserves RC14 & live SQLite DB)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -EnableOperationReview
+
+# 3) Post-apply CORE verification (read-only; add --include-decision2-probe only when approved)
+bun run "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\verify-rc15-core.ts"
+
+# 4) Degrade: disable RC10 operation review only (keep RC15 vendor)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -DisableOperationReviewOnly
+
+# 5) Full rollback to RC14 (live SQLite DB NOT overwritten)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" -RollbackToRc14
+```
+
+## 7. Out-of-Scope / Preserved
 
 - Production RC14 vendor (`agy-client-0.8.0-rc14`), existing sessions, memory, credentials, DPAPI key, signed Guardian v0.1.0, Mac CORE settings: **untouched**.
 - Windows Gemini / Antigravity connection repair & Helium HOLD release: **not started**.

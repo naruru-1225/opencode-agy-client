@@ -11,6 +11,7 @@ import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } 
 import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { CoreSharedMemoryClient } from "./core-memory-client.js";
 import { CoreOperationReviewClient } from "./operation-review-client.js";
+import { WindowsDevWorkerClient } from "./dev-worker-v12.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -188,6 +189,7 @@ export default Plugin.define({
     let coreClient: CoreHttpClient | CoreIpcClient | undefined;
     let coreMemoryClient: CoreSharedMemoryClient | undefined;
     let coreOperationReviewClient: CoreOperationReviewClient | undefined;
+    let coreDevWorkerClient: WindowsDevWorkerClient | undefined;
     let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
     const recordHealth = (snap: SubsystemHealthSnapshot) => {
       healthSnapshots.set(snap.id, snap);
@@ -220,8 +222,40 @@ export default Plugin.define({
           const ttlMs = typeof opRevCfg.ticketTtlMs === "number" && opRevCfg.ticketTtlMs > 0 ? opRevCfg.ticketTtlMs : undefined;
           coreOperationReviewClient = new CoreOperationReviewClient(coreClient, ttlMs ? { ttlMs } : undefined);
         }
+        const devWorkerCfg = (cRec.devWorker && typeof cRec.devWorker === "object" && !Array.isArray(cRec.devWorker))
+          ? cRec.devWorker as Record<string, unknown>
+          : undefined;
+        if (devWorkerCfg?.enabled === true) {
+          const workerId = typeof devWorkerCfg.workerId === "string" && devWorkerCfg.workerId.trim()
+            ? devWorkerCfg.workerId.trim()
+            : `win-opencode-${(process.env.COMPUTERNAME ?? "host").toLowerCase()}`;
+          const capabilities = Array.isArray(devWorkerCfg.capabilities)
+            ? devWorkerCfg.capabilities.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+            : undefined;
+          const heartbeatTtlSeconds = typeof devWorkerCfg.heartbeatTtlSeconds === "number" && devWorkerCfg.heartbeatTtlSeconds > 0
+            ? devWorkerCfg.heartbeatTtlSeconds
+            : undefined;
+          const stateFilePath = typeof devWorkerCfg.stateFilePath === "string" && devWorkerCfg.stateFilePath.trim()
+            ? devWorkerCfg.stateFilePath.trim()
+            : undefined;
+          const githubRepoSlug = typeof devWorkerCfg.githubRepoSlug === "string" && devWorkerCfg.githubRepoSlug.trim()
+            ? devWorkerCfg.githubRepoSlug.trim()
+            : undefined;
+          coreDevWorkerClient = new WindowsDevWorkerClient(coreClient, {
+            workerId,
+            capabilities,
+            heartbeatTtlSeconds,
+            stateFilePath,
+            githubRepoSlug,
+            includeLocalRepoPath: false, // Remote Mac CORE cannot read Windows paths
+          });
+        }
         const hs = await coreClient.connect();
         bridge.setCoreMemoryClient(coreMemoryClient);
+        if (coreDevWorkerClient && hs.capabilities.includes("delegation.heartbeat")) {
+          coreDevWorkerClient.state.recoverOnRestart();
+          void coreDevWorkerClient.sendHeartbeat({ online: true }).then(() => coreDevWorkerClient?.flushOutbox()).catch(() => {});
+        }
         if (coreOperationReviewClient) {
           bridge.setCoreOperationReviewClient(coreOperationReviewClient);
           const revStatus = await coreOperationReviewClient.getStatus();
@@ -265,6 +299,7 @@ export default Plugin.define({
       }
     }
     void coreDelegationPort;
+    void coreDevWorkerClient;
     // Opt-in formal CORE Guardian integration (disabled by default in production).
     const guardianCfg = (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts))
       ? (rawOpts as Record<string, unknown>).guardian

@@ -2,7 +2,7 @@
 
 - **Date**: 2026-12-27
 - **Repository / Branch**: `naruru-1225/opencode-agy-client` (`windows/dev-worker-v1.2-20261227`)
-- **CORE Reference Contract**: `naruru-1225/CORE` (`feat/core-router-foundation-20261220` @ `0443bb61f8a15b7bf7ff51a391fd5f64d1ca4dc5`)
+- **CORE Reference Contract**: `naruru-1225/CORE` (`feat/core-router-foundation-20261220` @ `f1fc9ff`)
 - **Production Status**: **NOT applied to production RC16** (`2d4b185` / PID `35388` / Port `28894` preserved untouched). Opt-in via `core.devWorker.enabled: true`.
 
 ## 1. Persistent Worker Runtime (`src/dev-worker-v12.ts` & `src/index.ts`)
@@ -15,6 +15,11 @@
   - Automatic lease renewal (`startLeaseAutoRenew()`) with immediate `AbortController.abort()` on lease loss (`FORBIDDEN`/expired) so work stops safely without committing on a lost lease.
   - Per-task isolated git worktree (`TaskWorktreeRunner`), real test execution, commit, optional remote branch push (`pushRemote`), and dirty-tree protection on cleanup.
   - Periodic offline outbox flush (`flushOutbox()`) with `idempotencyKey` deduplication.
+  - **`createOpenCodeDevWorkerExecutor()` wired in `src/index.ts`**:
+    - Reuses existing OpenCode CLI / session execution (`opencodeExecutable`, `authorizedModels`, `operationReviewClient`, `pushRemote`, `githubRepoSlug`).
+    - Enforces Luna-only for Mofuta/CORE feature creation; if authorized Luna is unavailable on Windows, transitions to `waiting_approval` (`luna_authorized_path_unavailable_hold`) and **never** substitutes another model/auth route.
+  - **No-claim guard (`canExecuteTasks` / `isExecutorAvailable`)**:
+    - When no authorized executor (`baseRepoDir`, `worktreeParentDir`, `opencodeExecutable`, non-empty `authorizedModels`) is ready, `WindowsDevWorkerRuntime` reports `online: false` and **never calls `delegation.claim_next`** — preventing unexecutable task grabs.
   - Safe graceful shutdown (`waitForIdle()` / `stop()`), wired into plugin `dispose()` in `src/index.ts` (sends `online: false` heartbeat on stop).
 
 ## 2. Cross-Host Artifact Verification (CORE `0443bb6` Aligned)
@@ -31,8 +36,8 @@
 ## 3. Verification Results
 
 - **TypeScript**: `npm run typecheck` (`tsc --noEmit`) — **PASS** (exit 0).
-- **Focused v1.2 + Real Isolated CORE `0443bb6` E2E**: `bun test test/dev-worker-v12.test.ts` — **6 pass / 0 fail** (74 `expect()` calls, `11.23s`).
-- **Full Regression Suite (Clean Host Run, Zero Relaxation)**: `bun test` — **538 pass / 0 fail** (88,903 `expect()` calls across 30 files, `74.84s`).
+- **Focused v1.2 + Real Isolated CORE `f1fc9ff` (`start_isolated_core_for_windows.py --mirror-repo`) E2E**: `bun test test/dev-worker-v12.test.ts` — **7 pass / 0 fail** (79 `expect()` calls, `9.45s`), verifying separate admin/worker tokens, least-privilege enforcement, server-side Mac git mirror verification (`allowed_git_repos`), no-claim when executor unavailable, and Luna-only HOLD.
+- **Full Regression Suite (Clean Host Run, Zero Relaxation)**: `bun test` — **539 pass / 0 fail** (88,253 `expect()` calls across 30 files, `67.59s`).
   - Root cause of earlier 1-test timeout (`code-mode-host.test.ts` 5002ms vs 5000ms): CPU/I/O contention from running PowerShell isolated scripts concurrently with `bun test`. Without concurrent load, `code-mode-host.test.ts` completes in `2823ms` (no test timeout or assertion was relaxed).
 
 ## 4. Real-Machine Integration Status & Explicit HOLDs

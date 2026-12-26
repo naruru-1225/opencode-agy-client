@@ -11,7 +11,11 @@ import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } 
 import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { CoreSharedMemoryClient } from "./core-memory-client.js";
 import { CoreOperationReviewClient } from "./operation-review-client.js";
-import { WindowsDevWorkerClient, WindowsDevWorkerRuntime } from "./dev-worker-v12.js";
+import {
+  WindowsDevWorkerClient,
+  WindowsDevWorkerRuntime,
+  createOpenCodeDevWorkerExecutor,
+} from "./dev-worker-v12.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -269,12 +273,34 @@ export default Plugin.define({
           const worktreeParentDir = typeof devWorkerCfg?.worktreeParentDir === "string" && devWorkerCfg.worktreeParentDir.trim()
             ? devWorkerCfg.worktreeParentDir.trim()
             : undefined;
+          const opencodeExecutable = typeof devWorkerCfg?.opencodeExecutable === "string" && devWorkerCfg.opencodeExecutable.trim()
+            ? devWorkerCfg.opencodeExecutable.trim()
+            : undefined;
+          const authorizedModels = Array.isArray(devWorkerCfg?.authorizedModels)
+            ? devWorkerCfg.authorizedModels.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+            : [];
+          const pushRemote = typeof devWorkerCfg?.pushRemote === "string" && devWorkerCfg.pushRemote.trim()
+            ? devWorkerCfg.pushRemote.trim()
+            : undefined;
+          const githubRepoSlug = typeof devWorkerCfg?.githubRepoSlug === "string" && devWorkerCfg.githubRepoSlug.trim()
+            ? devWorkerCfg.githubRepoSlug.trim()
+            : undefined;
+          const opencodeExec = createOpenCodeDevWorkerExecutor({
+            authorizedModels,
+            opencodeExecutable,
+            operationReviewClient: coreOperationReviewClient,
+            pushRemote,
+            githubRepoSlug,
+            includeLocalRepoPath: false,
+          });
           coreDevWorkerRuntime = new WindowsDevWorkerRuntime(coreDevWorkerClient, {
             pollIntervalMs,
             heartbeatIntervalMs,
             leaseRenewIntervalMs,
             baseRepoDir,
             worktreeParentDir,
+            executor: opencodeExec.executor,
+            isExecutorAvailable: () => Boolean(baseRepoDir && worktreeParentDir && opencodeExec.isAvailable()),
             onHealthChange: (state, detail) => {
               recordHealth({ id: "antigravity_acp", state, checkedAtMs: Date.now(), detail: `dev_worker:${detail}` });
             },

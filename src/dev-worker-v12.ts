@@ -1,9 +1,13 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { CoreIpcError } from "./core-ipc-client.js";
+import {
+  evaluateOperationReviewDecision,
+  type CoreOperationReviewClient,
+} from "./operation-review-client.js";
 
 /**
  * Windows OpenCode formal development worker for CORE Delegation IPC v1.2
@@ -1013,7 +1017,264 @@ export interface WindowsDevWorkerRuntimeOptions {
   readonly worktreeParentDir?: string;
   readonly cleanupWorktreeOnSuccess?: boolean;
   readonly executor?: DevWorkerTaskExecutor;
+  /**
+   * Guard returning true ONLY when the configured executor is genuinely ready to execute tasks.
+   * When false (or when `executor` is unset), the runtime will NOT advertise online availability
+   * and will NOT claim tasks from CORE.
+   */
+  readonly isExecutorAvailable?: () => boolean;
   readonly onHealthChange?: (state: "healthy" | "degraded", detail: string) => void;
+}
+
+export interface OpenCodeExecutorOptions {
+  /** Authorized model IDs available through the existing OpenCode host (never includes HOLD/forbidden models). */
+  readonly authorizedModels: readonly string[];
+  /** Path to existing OpenCode CLI executable (or custom agent runner callback for isolated tests). */
+  readonly opencodeExecutable?: string;
+  /** Optional custom agent runner (for reusing an existing OpenCode host session or isolated tests). */
+  readonly runAgent?: (params: {
+    readonly worktreeDir: string;
+    readonly model: string;
+    readonly effort: string;
+    readonly prompt: string;
+    readonly abortSignal: AbortSignal;
+  }) => Promise<{ readonly exitCode: number; readonly output: string }>;
+  /** Test command executed in the isolated worktree after agent changes. */
+  readonly testCommand?: {
+    readonly executable: string;
+    readonly args: readonly string[];
+    readonly displayCommand: string;
+  };
+  /** Optional CORE RC10 operation review client enforced before executing/pushing. */
+  readonly operationReviewClient?: CoreOperationReviewClient;
+  /** Optional git remote name (e.g. "origin") to push isolated task branch for cross-host Mac verification. */
+  readonly pushRemote?: string;
+  readonly githubRepoSlug?: string;
+  readonly includeLocalRepoPath?: boolean;
+}
+
+/**
+ * Creates a formal Windows OpenCode task executor that:
+ * - Reuses existing OpenCode CLI / session execution with designated `model` & `effort`.
+ * - Enforces Luna-only for Mofuta/CORE feature creation; holds (never substitutes) if Luna is unauthorized.
+ * - Enforces CORE RC10 operation review when configured.
+ * - Executes in an isolated task worktree, runs real tests, commits, optionally pushes `remote_ref`,
+ *   and returns structured `TestEvidence` (`log_sha256`, `diff_sha256`, `commit_sha`, `changed_files`).
+ */
+export function createOpenCodeDevWorkerExecutor(options: OpenCodeExecutorOptions): {
+  readonly executor: DevWorkerTaskExecutor;
+  readonly isAvailable: () => boolean;
+} {
+  const normalizedAuthorized = options.authorizedModels
+    .map((m) => m.trim())
+    .filter((m) => Boolean(m) && !FORBIDDEN_OR_HOLD_MODEL_RE.test(m));
+  const authorizedSet = new Set(normalizedAuthorized.map((m) => m.toLowerCase()));
+
+  const isAvailable = (): boolean => {
+    if (normalizedAuthorized.length === 0) return false;
+    if (options.runAgent) return true;
+    return Boolean(options.opencodeExecutable && existsSync(options.opencodeExecutable));
+  };
+
+  const runOpenCodeCli = (params: {
+    readonly worktreeDir: string;
+    readonly model: string;
+    readonly effort: string;
+    readonly prompt: string;
+    readonly abortSignal: AbortSignal;
+  }): Promise<{ readonly exitCode: number; readonly output: string }> => {
+    if (options.runAgent) return options.runAgent(params);
+    if (!options.opencodeExecutable) {
+      return Promise.resolve({ exitCode: 1, output: "opencode_executable_not_configured" });
+    }
+    return new Promise((resolve) => {
+      const args = [
+        "run",
+        "--model",
+        params.model,
+        "--effort",
+        params.effort,
+        params.prompt,
+      ];
+      const child = spawn(options.opencodeExecutable!, args, {
+        cwd: params.worktreeDir,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      let output = "";
+      child.stdout.on("data", (d: Buffer) => { output += d.toString("utf8"); });
+      child.stderr.on("data", (d: Buffer) => { output += d.toString("utf8"); });
+      const onAbort = () => {
+        try { child.kill(); } catch { /* ignore */ }
+      };
+      if (params.abortSignal.aborted) {
+        onAbort();
+      } else {
+        params.abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.on("close", (code) => {
+        params.abortSignal.removeEventListener("abort", onAbort);
+        resolve({ exitCode: typeof code === "number" ? code : 1, output });
+      });
+      child.on("error", (err) => {
+        params.abortSignal.removeEventListener("abort", onAbort);
+        resolve({ exitCode: 1, output: err.message });
+      });
+    });
+  };
+
+  const executor: DevWorkerTaskExecutor = async (ctx) => {
+    const requestedModel = (ctx.model || "").trim();
+    const requestedEffort = (ctx.effort || "low").trim().toLowerCase();
+
+    if (!requestedModel || FORBIDDEN_OR_HOLD_MODEL_RE.test(requestedModel)) {
+      return {
+        status: "failed",
+        error: `forbidden_or_missing_model:${requestedModel || "empty"}`,
+        retryable: false,
+      };
+    }
+
+    // Strict Luna-only enforcement for Mofuta / CORE feature creation.
+    if (isMofutaOrCoreCreationTask(ctx.record)) {
+      if (!LUNA_MODEL_RE.test(requestedModel)) {
+        return {
+          status: "failed",
+          error: `luna_only_constraint_violation:${requestedModel}`,
+          retryable: false,
+        };
+      }
+      if (!authorizedSet.has(requestedModel.toLowerCase())) {
+        return {
+          status: "waiting_approval",
+          approvalTargetHash: sha256Hex(`${ctx.record.task_id}:luna_authorized_path_unavailable_hold`),
+          reason: `luna_authorized_path_unavailable_hold:${requestedModel}`,
+          nextStep: "enable_authorized_luna_path_without_substituting_model",
+        };
+      }
+    } else if (!authorizedSet.has(requestedModel.toLowerCase())) {
+      return {
+        status: "waiting_approval",
+        approvalTargetHash: sha256Hex(`${ctx.record.task_id}:model_not_authorized:${requestedModel}`),
+        reason: `model_not_authorized_on_worker:${requestedModel}`,
+        nextStep: "authorize_designated_model_on_windows_worker",
+      };
+    }
+
+    if (!ctx.worktreeDir) {
+      return {
+        status: "failed",
+        error: "worktree_isolation_required",
+        retryable: false,
+      };
+    }
+
+    // Optional CORE RC10 operation review gate before running worktree agent/tests.
+    if (options.operationReviewClient) {
+      const { response } = await options.operationReviewClient.review({
+        sessionID: `dev-worker:${ctx.record.task_id}`,
+        acpSessionId: `dev-worker:${ctx.lease.lease_token.slice(0, 12)}`,
+        toolCallId: `exec-${ctx.record.task_id}`,
+        toolName: "opencode_dev_worker",
+        action: "edit",
+        operationKind: "edit",
+        userRequest: ctx.record.summary ?? ctx.record.reason ?? ctx.record.task_id,
+        command: `opencode run --model ${requestedModel} --effort ${requestedEffort}`,
+        targetRef: ctx.branch ?? ctx.record.task_id,
+        targetRevision: `lease-${ctx.lease.lease_token.slice(0, 12)}`,
+        cwd: ctx.worktreeDir,
+        policyRevision: 1,
+        sensitivity: "ordinary_personal",
+      });
+      const verdict = evaluateOperationReviewDecision({
+        hostEffect: "allow",
+        antigravityReview: "unavailable",
+        coreReview: response,
+        requiresHumanApproval: false,
+        humanApproved: false,
+      });
+      if (verdict.decision === "ask") {
+        return {
+          status: "waiting_approval",
+          approvalTargetHash: sha256Hex(`${ctx.record.task_id}:op_review:${verdict.reasonCode}`),
+          reason: verdict.reasonCode,
+          nextStep: "owner_approval_required_by_operation_review",
+        };
+      }
+      if (verdict.decision !== "allow") {
+        return {
+          status: "failed",
+          error: `operation_review_denied:${verdict.reasonCode}`,
+          retryable: false,
+        };
+      }
+    }
+
+    await ctx.reportProgress(20);
+    const prompt = [
+      `Task ID: ${ctx.record.task_id}`,
+      `Summary: ${ctx.record.summary ?? ""}`,
+      `Reason: ${ctx.record.reason ?? ""}`,
+      `Worktree: ${ctx.worktreeDir}`,
+    ].join("\n");
+
+    const agentRes = await runOpenCodeCli({
+      worktreeDir: ctx.worktreeDir,
+      model: requestedModel,
+      effort: requestedEffort,
+      prompt,
+      abortSignal: ctx.abortSignal,
+    });
+    if (ctx.abortSignal.aborted) {
+      return { status: "failed", error: "aborted_on_lease_loss_or_stop", retryable: true };
+    }
+    if (agentRes.exitCode !== 0) {
+      return {
+        status: "failed",
+        error: `opencode_agent_exit_${agentRes.exitCode}:${agentRes.output.slice(0, 240)}`,
+        retryable: true,
+      };
+    }
+
+    await ctx.reportProgress(70);
+    const testCmd = options.testCommand ?? {
+      executable: process.execPath,
+      args: ["test"],
+      displayCommand: "bun test",
+    };
+    const built = TaskWorktreeRunner.commitAndCollectEvidence({
+      worktreeDir: ctx.worktreeDir,
+      commitMessage: `feat(dev-worker): complete ${ctx.record.task_id}`,
+      testExecutable: testCmd.executable,
+      testArgs: testCmd.args,
+      displayCommand: testCmd.displayCommand,
+      includeLocalRepoPath: options.includeLocalRepoPath ?? false,
+      githubRepoSlug: options.githubRepoSlug,
+      pushRemote: options.pushRemote,
+      branchName: ctx.branch,
+    });
+
+    const evCheck = validateTestEvidenceLocal(built.evidence);
+    if (!evCheck.ok) {
+      return {
+        status: "failed",
+        error: `test_evidence_failed:${evCheck.reason}`,
+        retryable: true,
+      };
+    }
+
+    await ctx.reportProgress(95);
+    return {
+      status: "completed",
+      artifactId: `art-${ctx.record.task_id}-${built.commitSha.slice(0, 8)}`,
+      artifactTitle: ctx.record.summary ?? `Task ${ctx.record.task_id}`,
+      contentRef: built.contentRef,
+      testEvidence: built.evidence,
+      actualQuotaRatio: 0.01,
+    };
+  };
+
+  return { executor, isAvailable };
 }
 
 /**
@@ -1038,6 +1299,7 @@ export class WindowsDevWorkerRuntime {
   private readonly worktreeParentDir?: string;
   private readonly cleanupWorktreeOnSuccess: boolean;
   private readonly executor?: DevWorkerTaskExecutor;
+  private readonly isExecutorAvailable?: () => boolean;
   private readonly onHealthChange?: (state: "healthy" | "degraded", detail: string) => void;
 
   private running = false;
@@ -1064,7 +1326,13 @@ export class WindowsDevWorkerRuntime {
     this.worktreeParentDir = options.worktreeParentDir;
     this.cleanupWorktreeOnSuccess = options.cleanupWorktreeOnSuccess ?? true;
     this.executor = options.executor;
+    this.isExecutorAvailable = options.isExecutorAvailable;
     this.onHealthChange = options.onHealthChange;
+  }
+
+  /** True strictly when a real executor is configured and reports ready to run tasks. */
+  get canExecuteTasks(): boolean {
+    return Boolean(this.executor && (this.isExecutorAvailable ? this.isExecutorAvailable() : true));
   }
 
   get isRunning(): boolean {
@@ -1128,11 +1396,17 @@ export class WindowsDevWorkerRuntime {
 
   async heartbeatTick(): Promise<boolean> {
     try {
-      const hb = await this.client.sendHeartbeat({ online: true });
-      if (hb.ok && hb.online) {
+      const online = this.canExecuteTasks;
+      const hb = await this.client.sendHeartbeat({ online });
+      if (hb.ok && hb.online && online) {
         this.setHealth("healthy", `heartbeat:${hb.host}:${hb.harness}`);
         await this.client.flushOutbox();
         return true;
+      }
+      if (!online) {
+        this.setHealth("degraded", "executor_unavailable_no_claim");
+        await this.client.flushOutbox();
+        return false;
       }
       this.setHealth("degraded", "heartbeat_rejected");
       return false;
@@ -1145,6 +1419,12 @@ export class WindowsDevWorkerRuntime {
   async pollOnce(): Promise<boolean> {
     if (!this.running || this.pollInProgress) return false;
     if (this.inFlightControllers.size >= this.maxConcurrentTasks) return false;
+    // STRICT: Never claim tasks when no authorized executor is available!
+    if (!this.canExecuteTasks) {
+      await this.client.flushOutbox().catch(() => {});
+      this.setHealth("degraded", "executor_unavailable_no_claim");
+      return false;
+    }
     this.pollInProgress = true;
     try {
       await this.client.flushOutbox();

@@ -10,6 +10,7 @@ import {
   TaskWorktreeRunner,
   WindowsDevWorkerClient,
   WindowsDevWorkerRuntime,
+  createOpenCodeDevWorkerExecutor,
   isMofutaOrCoreCreationTask,
   sha256Hex,
   validateClaimedTaskEligibility,
@@ -303,6 +304,62 @@ describe("Windows Dev Worker v1.2 — contract, constraints, worktree, durable q
       rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  test("runtime NEVER claims tasks when executor is unavailable, and OpenCode executor holds (never substitutes) when Luna is unauthorized", async () => {
+    const calls: string[] = [];
+    const mockTransport: DevWorkerTransport = {
+      clientId: "windows_opencode",
+      isConnected: true,
+      async connect() { return { accepted: true }; },
+      async call<T = Record<string, unknown>>(op: string): Promise<T> {
+        calls.push(op);
+        if (op === "delegation.heartbeat") {
+          return { ok: true, host: "windows", harness: "opencode", online: false, authenticated_client_id: "windows_opencode", last_heartbeat: null, ttl_seconds: 300 } as T;
+        }
+        throw new Error(`Unexpected call when executor unavailable: ${op}`);
+      },
+    };
+    const client = new WindowsDevWorkerClient(mockTransport, { workerId: "win-noexec-01" });
+    const unavailExec = createOpenCodeDevWorkerExecutor({ authorizedModels: [] });
+    expect(unavailExec.isAvailable()).toBe(false);
+
+    const runtime = new WindowsDevWorkerRuntime(client, {
+      heartbeatIntervalMs: 60_000,
+      pollIntervalMs: 60_000,
+      executor: unavailExec.executor,
+      isExecutorAvailable: unavailExec.isAvailable,
+    });
+    await runtime.start();
+    const claimed = await runtime.pollOnce();
+    expect(claimed).toBe(false);
+    expect(calls).not.toContain("delegation.claim_next");
+    await runtime.stop();
+
+    // Luna-only HOLD: worker only authorizes gemini-4-neon, task is Mofuta creation requesting gpt-6-luna -> HOLD (never substitute!)
+    let agentInvoked = false;
+    const neonOnly = createOpenCodeDevWorkerExecutor({
+      authorizedModels: ["gemini-4-neon"],
+      runAgent: async () => {
+        agentInvoked = true;
+        return { exitCode: 0, output: "should not run" };
+      },
+    });
+    const holdOutcome = await neonOnly.executor({
+      record: makeRecord({ task_id: "t-mofuta-luna", task_kind: "owner_feature_create", summary: "Create Mofuta helper", selected_model: "gpt-6-luna" }),
+      lease: makeLease({ task_id: "t-mofuta-luna" }),
+      worktreeDir: process.cwd(),
+      branch: "task/t-mofuta-luna",
+      model: "gpt-6-luna",
+      effort: "low",
+      abortSignal: new AbortController().signal,
+      reportProgress: async () => {},
+    });
+    expect(agentInvoked).toBe(false);
+    expect(holdOutcome.status).toBe("waiting_approval");
+    if (holdOutcome.status === "waiting_approval") {
+      expect(holdOutcome.reason).toContain("luna_authorized_path_unavailable_hold");
+    }
+  });
 });
 
 const hasRealCoreV12 = existsSync(path.join(CORE_V12_ROOT, "core_service", "__main__.py")) && existsSync(PYTHON_EXE);
@@ -579,12 +636,28 @@ describe("Windows Dev Worker v1.2 — REAL isolated CORE 0e12690 end-to-end acce
       execFileSync("git", ["-C", baseRepo, "push", "-u", "origin", "HEAD:refs/heads/main"], { windowsHide: true });
       execFileSync("git", ["clone", bareRemote, macVerifyRepo], { windowsHide: true });
 
-      const server = spawn(PYTHON_EXE, ["-m", "core_service", "--config", cfgPath], {
-        cwd: CORE_V12_ROOT,
-        env: { ...process.env, PYTHONPATH: CORE_V12_ROOT, PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1" },
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
+      const server = spawn(
+        PYTHON_EXE,
+        [
+          path.join(CORE_V12_ROOT, "scripts", "start_isolated_core_for_windows.py"),
+          "--port",
+          String(port),
+          "--db-path",
+          dbPath,
+          "--token",
+          "tok-win-rt-001",
+          "--admin-token",
+          "tok-core-rt-001",
+          "--mirror-repo",
+          bareRemote,
+        ],
+        {
+          cwd: CORE_V12_ROOT,
+          env: { ...process.env, PYTHONPATH: CORE_V12_ROOT, PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1" },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        },
+      );
 
       const endpointUrl = `http://127.0.0.1:${port}/v1/rpc`;
       const adminHttp = new CoreHttpClient({ endpointUrl, tokenFile: adminTokFile, clientId: "core", timeoutMs: 10_000 });
@@ -613,6 +686,29 @@ describe("Windows Dev Worker v1.2 — REAL isolated CORE 0e12690 end-to-end acce
           githubRepoSlug: "naruru-1225/opencode-agy-client",
         });
 
+        const opencodeExec = createOpenCodeDevWorkerExecutor({
+          authorizedModels: ["gpt-6-luna"],
+          runAgent: async (params) => {
+            expect(params.model).toBe("gpt-6-luna");
+            expect(params.effort).toBe("low");
+            writeFileSync(path.join(params.worktreeDir, "mul.mjs"), "export const mul = (a, b) => a * b;\n", "utf8");
+            writeFileSync(
+              path.join(params.worktreeDir, "mul.test.mjs"),
+              "import assert from 'node:assert/strict'; import { mul } from './mul.mjs'; assert.equal(mul(3, 4), 12); console.log('1 pass\\n0 fail');\n",
+              "utf8",
+            );
+            return { exitCode: 0, output: "created mul.mjs and mul.test.mjs" };
+          },
+          testCommand: {
+            executable: process.execPath,
+            args: ["mul.test.mjs"],
+            displayCommand: "bun mul.test.mjs",
+          },
+          pushRemote: "origin",
+          githubRepoSlug: "naruru-1225/opencode-agy-client",
+          includeLocalRepoPath: false,
+        });
+
         let capturedEvidence: Record<string, unknown> | undefined;
         let capturedBranch = "";
         const runtime = new WindowsDevWorkerRuntime(client, {
@@ -622,39 +718,14 @@ describe("Windows Dev Worker v1.2 — REAL isolated CORE 0e12690 end-to-end acce
           baseRepoDir: baseRepo,
           worktreeParentDir: wtRoot,
           executor: async (ctx) => {
-            expect(ctx.worktreeDir).toBeTruthy();
-            expect(ctx.model).toBe("gpt-6-luna");
-            expect(ctx.effort).toBe("low");
-            await ctx.reportProgress(30);
-            writeFileSync(path.join(ctx.worktreeDir!, "mul.mjs"), "export const mul = (a, b) => a * b;\n", "utf8");
-            writeFileSync(
-              path.join(ctx.worktreeDir!, "mul.test.mjs"),
-              "import assert from 'node:assert/strict'; import { mul } from './mul.mjs'; assert.equal(mul(3, 4), 12); console.log('1 pass\\n0 fail');\n",
-              "utf8",
-            );
-            const built = TaskWorktreeRunner.commitAndCollectEvidence({
-              worktreeDir: ctx.worktreeDir!,
-              commitMessage: "feat: add mul helper and test",
-              testExecutable: process.execPath,
-              testArgs: ["mul.test.mjs"],
-              displayCommand: "bun mul.test.mjs",
-              includeLocalRepoPath: false,
-              githubRepoSlug: "naruru-1225/opencode-agy-client",
-              pushRemote: "origin",
-              branchName: ctx.branch,
-            });
             capturedBranch = ctx.branch ?? "";
-            capturedEvidence = built.evidence as unknown as Record<string, unknown>;
-            await ctx.reportProgress(90);
-            return {
-              status: "completed",
-              artifactId: "art-crosshost-1",
-              artifactTitle: "Mul helper",
-              contentRef: built.contentRef,
-              testEvidence: built.evidence,
-              actualQuotaRatio: 0.01,
-            };
+            const outcome = await opencodeExec.executor(ctx);
+            if (outcome.status === "completed") {
+              capturedEvidence = outcome.testEvidence as unknown as Record<string, unknown>;
+            }
+            return outcome;
           },
+          isExecutorAvailable: opencodeExec.isAvailable,
         });
 
         await runtime.start();

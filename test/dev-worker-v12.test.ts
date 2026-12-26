@@ -9,6 +9,7 @@ import {
   DevWorkerDurableState,
   TaskWorktreeRunner,
   WindowsDevWorkerClient,
+  WindowsDevWorkerRuntime,
   isMofutaOrCoreCreationTask,
   sha256Hex,
   validateClaimedTaskEligibility,
@@ -518,6 +519,175 @@ describe("Windows Dev Worker v1.2 — REAL isolated CORE 0e12690 end-to-end acce
         expect(c3.claimed).toBe(false);
 
         TaskWorktreeRunner.cleanupTaskWorktree({ baseRepoDir: baseRepo, worktreeDir });
+      } finally {
+        await winHttp.close();
+        await adminHttp.close();
+        try { server.kill(); } catch { /* ignore */ }
+        await new Promise((r) => setTimeout(r, 200));
+        rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    },
+    30_000,
+  );
+
+  (hasRealCoreV12 ? test : test.skip)(
+    "WindowsDevWorkerRuntime runs persistent loop, pushes cross-host remote_ref + diff_sha256 without Windows repo_path, verifies from independent Mac-side clone, and stops safely",
+    async () => {
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "win-core-runtime-e2e-"));
+      const dbPath = path.join(tmp, "core_runtime.sqlite");
+      const cfgPath = path.join(tmp, "core_runtime.json");
+      const adminTokFile = path.join(tmp, "core.tok");
+      const winTokFile = path.join(tmp, "win.tok");
+      const bareRemote = path.join(tmp, "remote.git");
+      const baseRepo = path.join(tmp, "win-repo");
+      const macVerifyRepo = path.join(tmp, "mac-verify-repo");
+      const wtRoot = path.join(tmp, "worktrees");
+      const stateFile = path.join(tmp, "runtime-state.json");
+      const port = await findFreePort();
+
+      writeFileSync(adminTokFile, "tok-core-rt-001", "utf8");
+      writeFileSync(winTokFile, "tok-win-rt-001", "utf8");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          env: "restricted",
+          transport: "http",
+          host: "127.0.0.1",
+          port,
+          db_path: dbPath,
+          require_auth: true,
+          client_tokens: { core: "tok-core-rt-001", windows_opencode: "tok-win-rt-001" },
+          enable_google_drive: false,
+          enable_google_ingestion: false,
+          enable_channel_hub: false,
+          enable_live_guardian_rpc: false,
+        }),
+        "utf8",
+      );
+
+      // Create simulated GitHub bare remote + Windows clone + independent Mac-side clone
+      execFileSync("git", ["init", "--bare", bareRemote], { windowsHide: true });
+      execFileSync("git", ["init", baseRepo], { windowsHide: true });
+      execFileSync("git", ["-C", baseRepo, "remote", "add", "origin", bareRemote], { windowsHide: true });
+      writeFileSync(path.join(baseRepo, "README.md"), "# Cross-Host Demo\n", "utf8");
+      execFileSync("git", ["-C", baseRepo, "add", "-A"], { windowsHide: true });
+      execFileSync(
+        "git",
+        ["-C", baseRepo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "init"],
+        { windowsHide: true },
+      );
+      execFileSync("git", ["-C", baseRepo, "push", "-u", "origin", "HEAD:refs/heads/main"], { windowsHide: true });
+      execFileSync("git", ["clone", bareRemote, macVerifyRepo], { windowsHide: true });
+
+      const server = spawn(PYTHON_EXE, ["-m", "core_service", "--config", cfgPath], {
+        cwd: CORE_V12_ROOT,
+        env: { ...process.env, PYTHONPATH: CORE_V12_ROOT, PYTHONDONTWRITEBYTECODE: "1", PYTHONUTF8: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const endpointUrl = `http://127.0.0.1:${port}/v1/rpc`;
+      const adminHttp = new CoreHttpClient({ endpointUrl, tokenFile: adminTokFile, clientId: "core", timeoutMs: 10_000 });
+      const winHttp = new CoreHttpClient({ endpointUrl, tokenFile: winTokFile, clientId: "windows_opencode", timeoutMs: 10_000 });
+
+      try {
+        await waitForHttpReady(adminHttp);
+        await winHttp.connect();
+
+        await adminHttp.call("delegation.submit", {
+          task_id: "t-crosshost-1",
+          recipient: "opencode",
+          reason: "Cross-host verified task",
+          summary: "Create cross-host math helper",
+          target_host: "windows",
+          harness: "opencode",
+          selected_model: "gpt-6-luna",
+          selected_effort: "low",
+        });
+
+        const client = new WindowsDevWorkerClient(winHttp, {
+          workerId: "win-opencode-rt-01",
+          capabilities: ["git", "unittest", "node", "bun", "powershell"],
+          stateFilePath: stateFile,
+          includeLocalRepoPath: false, // STRICT: NEVER send Windows local repo_path!
+          githubRepoSlug: "naruru-1225/opencode-agy-client",
+        });
+
+        let capturedEvidence: Record<string, unknown> | undefined;
+        let capturedBranch = "";
+        const runtime = new WindowsDevWorkerRuntime(client, {
+          heartbeatIntervalMs: 60_000,
+          pollIntervalMs: 60_000,
+          leaseRenewIntervalMs: 60_000,
+          baseRepoDir: baseRepo,
+          worktreeParentDir: wtRoot,
+          executor: async (ctx) => {
+            expect(ctx.worktreeDir).toBeTruthy();
+            expect(ctx.model).toBe("gpt-6-luna");
+            expect(ctx.effort).toBe("low");
+            await ctx.reportProgress(30);
+            writeFileSync(path.join(ctx.worktreeDir!, "mul.mjs"), "export const mul = (a, b) => a * b;\n", "utf8");
+            writeFileSync(
+              path.join(ctx.worktreeDir!, "mul.test.mjs"),
+              "import assert from 'node:assert/strict'; import { mul } from './mul.mjs'; assert.equal(mul(3, 4), 12); console.log('1 pass\\n0 fail');\n",
+              "utf8",
+            );
+            const built = TaskWorktreeRunner.commitAndCollectEvidence({
+              worktreeDir: ctx.worktreeDir!,
+              commitMessage: "feat: add mul helper and test",
+              testExecutable: process.execPath,
+              testArgs: ["mul.test.mjs"],
+              displayCommand: "bun mul.test.mjs",
+              includeLocalRepoPath: false,
+              githubRepoSlug: "naruru-1225/opencode-agy-client",
+              pushRemote: "origin",
+              branchName: ctx.branch,
+            });
+            capturedBranch = ctx.branch ?? "";
+            capturedEvidence = built.evidence as unknown as Record<string, unknown>;
+            await ctx.reportProgress(90);
+            return {
+              status: "completed",
+              artifactId: "art-crosshost-1",
+              artifactTitle: "Mul helper",
+              contentRef: built.contentRef,
+              testEvidence: built.evidence,
+              actualQuotaRatio: 0.01,
+            };
+          },
+        });
+
+        await runtime.start();
+        expect(runtime.isRunning).toBe(true);
+        expect(runtime.currentHealth).toBe("healthy");
+
+        const claimed = await runtime.pollOnce();
+        expect(claimed).toBe(true);
+
+        // Wait for in-flight task completion, then stop gracefully
+        await runtime.waitForIdle();
+        await runtime.stop();
+        expect(runtime.isRunning).toBe(false);
+        expect(runtime.activeTaskCount).toBe(0);
+
+        // Verify CORE recorded task as completed with diff_sha256 & remote_ref and NO Windows repo_path
+        const rec = await adminHttp.call<Record<string, unknown>>("delegation.get", { task_id: "t-crosshost-1" });
+        expect(rec.status).toBe("completed");
+        expect(capturedEvidence?.repo_path).toBeUndefined();
+        expect(capturedEvidence?.diff_sha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(capturedEvidence?.remote_ref).toBe(`origin/${capturedBranch}`);
+
+        // Simulate Mac CORE verifying commit & changed_files from its own independent clone via git fetch!
+        execFileSync("git", ["-C", macVerifyRepo, "fetch", "origin", capturedBranch], { windowsHide: true });
+        const commitSha = String(capturedEvidence?.commit_sha ?? "");
+        execFileSync("git", ["-C", macVerifyRepo, "cat-file", "-e", `${commitSha}^{commit}`], { windowsHide: true });
+        const filesInCommit = execFileSync(
+          "git",
+          ["-C", macVerifyRepo, "show", "--name-only", "--format=", commitSha],
+          { encoding: "utf8", windowsHide: true },
+        ).trim().split(/\r?\n/);
+        expect(filesInCommit).toContain("mul.mjs");
+        expect(filesInCommit).toContain("mul.test.mjs");
       } finally {
         await winHttp.close();
         await adminHttp.close();

@@ -11,7 +11,7 @@ import { createVerifiedActiveGuardianSession, evaluateCombinedOperationReview } 
 import { CoreHttpClient, CoreIpcClient } from "./core-ipc-client.js";
 import { CoreSharedMemoryClient } from "./core-memory-client.js";
 import { CoreOperationReviewClient } from "./operation-review-client.js";
-import { WindowsDevWorkerClient } from "./dev-worker-v12.js";
+import { WindowsDevWorkerClient, WindowsDevWorkerRuntime } from "./dev-worker-v12.js";
 import { createCoreIpcDelegationPort } from "./delegation-client.js";
 import { QuotaTrendRecorder, classifyQuotaError, evaluateQuotaBucket } from "./quota-health.js";
 import { buildRouterUiSnapshot, type RouterModelRegistryEntry } from "./router-adapter.js";
@@ -190,6 +190,7 @@ export default Plugin.define({
     let coreMemoryClient: CoreSharedMemoryClient | undefined;
     let coreOperationReviewClient: CoreOperationReviewClient | undefined;
     let coreDevWorkerClient: WindowsDevWorkerClient | undefined;
+    let coreDevWorkerRuntime: WindowsDevWorkerRuntime | undefined;
     let coreDelegationPort: ReturnType<typeof createCoreIpcDelegationPort> | undefined;
     const recordHealth = (snap: SubsystemHealthSnapshot) => {
       healthSnapshots.set(snap.id, snap);
@@ -253,8 +254,32 @@ export default Plugin.define({
         const hs = await coreClient.connect();
         bridge.setCoreMemoryClient(coreMemoryClient);
         if (coreDevWorkerClient && hs.capabilities.includes("delegation.heartbeat")) {
-          coreDevWorkerClient.state.recoverOnRestart();
-          void coreDevWorkerClient.sendHeartbeat({ online: true }).then(() => coreDevWorkerClient?.flushOutbox()).catch(() => {});
+          const pollIntervalMs = typeof devWorkerCfg?.pollIntervalMs === "number" && devWorkerCfg.pollIntervalMs >= 1_000
+            ? devWorkerCfg.pollIntervalMs
+            : undefined;
+          const heartbeatIntervalMs = typeof devWorkerCfg?.heartbeatIntervalMs === "number" && devWorkerCfg.heartbeatIntervalMs >= 5_000
+            ? devWorkerCfg.heartbeatIntervalMs
+            : undefined;
+          const leaseRenewIntervalMs = typeof devWorkerCfg?.leaseRenewIntervalMs === "number" && devWorkerCfg.leaseRenewIntervalMs >= 5_000
+            ? devWorkerCfg.leaseRenewIntervalMs
+            : undefined;
+          const baseRepoDir = typeof devWorkerCfg?.baseRepoDir === "string" && devWorkerCfg.baseRepoDir.trim()
+            ? devWorkerCfg.baseRepoDir.trim()
+            : undefined;
+          const worktreeParentDir = typeof devWorkerCfg?.worktreeParentDir === "string" && devWorkerCfg.worktreeParentDir.trim()
+            ? devWorkerCfg.worktreeParentDir.trim()
+            : undefined;
+          coreDevWorkerRuntime = new WindowsDevWorkerRuntime(coreDevWorkerClient, {
+            pollIntervalMs,
+            heartbeatIntervalMs,
+            leaseRenewIntervalMs,
+            baseRepoDir,
+            worktreeParentDir,
+            onHealthChange: (state, detail) => {
+              recordHealth({ id: "antigravity_acp", state, checkedAtMs: Date.now(), detail: `dev_worker:${detail}` });
+            },
+          });
+          await coreDevWorkerRuntime.start();
         }
         if (coreOperationReviewClient) {
           bridge.setCoreOperationReviewClient(coreOperationReviewClient);
@@ -695,6 +720,9 @@ export default Plugin.define({
         await bridge.disposeAll({ allowHandover });
         if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
         await quotaBridgeHandle?.close().catch(() => {});
+        await coreDevWorkerRuntime?.stop().catch(() => {});
+        coreDevWorkerRuntime = undefined;
+        coreDevWorkerClient = undefined;
         coreMemoryClient = undefined;
         bridge.setCoreMemoryClient(undefined);
         await coreClient?.close().catch(() => {});

@@ -128,6 +128,9 @@ export interface StructuredTestEvidence {
   readonly changed_files: readonly string[];
   readonly commit_sha?: string;
   readonly repo_path?: string;
+  readonly diff_excerpt?: string;
+  readonly diff_sha256?: string;
+  readonly remote_ref?: string;
 }
 
 export interface EligibilityCheckResult {
@@ -267,6 +270,14 @@ export function validateTestEvidenceLocal(evidence: StructuredTestEvidence): {
   const computed = sha256Hex(evidence.log_excerpt);
   if (computed !== evidence.log_sha256.toLowerCase()) {
     return { ok: false, reason: "log_sha256_mismatch" };
+  }
+  if (evidence.diff_sha256) {
+    if (!evidence.diff_excerpt) {
+      return { ok: false, reason: "missing_diff_excerpt_for_diff_sha256" };
+    }
+    if (sha256Hex(evidence.diff_excerpt) !== evidence.diff_sha256.toLowerCase()) {
+      return { ok: false, reason: "diff_sha256_mismatch" };
+    }
   }
   return { ok: true, reason: "valid" };
 }
@@ -439,9 +450,12 @@ export class TaskWorktreeRunner {
     readonly parseCounts?: (output: string) => { readonly passed: number; readonly failed: number };
     readonly includeLocalRepoPath?: boolean;
     readonly githubRepoSlug?: string;
+    readonly pushRemote?: string;
+    readonly branchName?: string;
   }): {
     readonly commitSha: string;
     readonly contentRef: string;
+    readonly remoteRef?: string;
     readonly evidence: StructuredTestEvidence;
   } {
     const run = spawnSync(options.testExecutable, [...options.testArgs], {
@@ -504,6 +518,30 @@ export class TaskWorktreeRunner {
       ? changedOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
       : [];
 
+    const rawDiff = execFileSync(
+      "git",
+      ["-C", options.worktreeDir, "show", "--format=", "--patch", commitSha],
+      { encoding: "utf8", windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+    ).trim();
+    const diffExcerpt = rawDiff.slice(0, 16_384);
+    const diffSha256 = diffExcerpt ? sha256Hex(diffExcerpt) : "";
+
+    let remoteRef: string | undefined;
+    if (options.pushRemote) {
+      const currentBranch =
+        options.branchName?.trim() ||
+        execFileSync("git", ["-C", options.worktreeDir, "rev-parse", "--abbrev-ref", "HEAD"], {
+          encoding: "utf8",
+          windowsHide: true,
+        }).trim();
+      execFileSync(
+        "git",
+        ["-C", options.worktreeDir, "push", options.pushRemote, `HEAD:refs/heads/${currentBranch}`],
+        { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      remoteRef = `${options.pushRemote}/${currentBranch}`;
+    }
+
     const contentRef = options.githubRepoSlug
       ? `github:${options.githubRepoSlug}@${commitSha}`
       : `commit:${commitSha}`;
@@ -518,9 +556,11 @@ export class TaskWorktreeRunner {
       log_sha256: logSha256,
       changed_files: changedFiles,
       commit_sha: commitSha,
+      ...(diffExcerpt ? { diff_excerpt: diffExcerpt, diff_sha256: diffSha256 } : {}),
+      ...(remoteRef ? { remote_ref: remoteRef } : {}),
       ...(options.includeLocalRepoPath ? { repo_path: options.worktreeDir } : {}),
     };
-    return { commitSha, contentRef, evidence };
+    return { commitSha, contentRef, ...(remoteRef ? { remoteRef } : {}), evidence };
   }
 
   static cleanupTaskWorktree(options: {
@@ -815,6 +855,9 @@ export class WindowsDevWorkerClient {
       log_sha256: options.testEvidence.log_sha256,
       changed_files: [...options.testEvidence.changed_files],
       ...(options.testEvidence.commit_sha ? { commit_sha: options.testEvidence.commit_sha } : {}),
+      ...(options.testEvidence.diff_excerpt ? { diff_excerpt: options.testEvidence.diff_excerpt } : {}),
+      ...(options.testEvidence.diff_sha256 ? { diff_sha256: options.testEvidence.diff_sha256 } : {}),
+      ...(options.testEvidence.remote_ref ? { remote_ref: options.testEvidence.remote_ref } : {}),
       ...(this.includeLocalRepoPath && options.testEvidence.repo_path
         ? { repo_path: options.testEvidence.repo_path }
         : {}),
@@ -920,5 +963,383 @@ export class WindowsDevWorkerClient {
       droppedPermanent,
       remaining: this.state.getPendingOutbox().length,
     };
+  }
+}
+
+
+export interface DevWorkerTaskExecutionContext {
+  readonly record: DelegationTaskRecord;
+  readonly lease: DelegationLease;
+  readonly worktreeDir?: string;
+  readonly branch?: string;
+  readonly model: string;
+  readonly effort: string;
+  readonly abortSignal: AbortSignal;
+  readonly reportProgress: (percent: number) => Promise<void>;
+}
+
+export type DevWorkerTaskExecutionOutcome =
+  | Readonly<{
+      status: "completed";
+      artifactId: string;
+      artifactTitle: string;
+      contentRef: string;
+      testEvidence: StructuredTestEvidence;
+      actualQuotaRatio?: number;
+    }>
+  | Readonly<{
+      status: "waiting_approval";
+      approvalTargetHash: string;
+      reason: string;
+      nextStep?: string;
+    }>
+  | Readonly<{
+      status: "failed";
+      error: string;
+      retryable?: boolean;
+    }>;
+
+export type DevWorkerTaskExecutor = (
+  ctx: DevWorkerTaskExecutionContext,
+) => Promise<DevWorkerTaskExecutionOutcome>;
+
+export interface WindowsDevWorkerRuntimeOptions {
+  readonly heartbeatIntervalMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly leaseRenewIntervalMs?: number;
+  readonly leaseExtendSeconds?: number;
+  readonly maxConcurrentTasks?: number;
+  readonly baseRepoDir?: string;
+  readonly worktreeParentDir?: string;
+  readonly cleanupWorktreeOnSuccess?: boolean;
+  readonly executor?: DevWorkerTaskExecutor;
+  readonly onHealthChange?: (state: "healthy" | "degraded", detail: string) => void;
+}
+
+/**
+ * Persistent Windows development worker runtime loop:
+ * - Periodic heartbeat & connection health monitoring
+ * - Startup restart reconciliation of persisted active leases
+ * - Continuous `delegation.claim_next` polling with bounded concurrency
+ * - Strict eligibility enforcement (host/harness/capabilities/Luna-only/HOLD/Effort)
+ * - Automatic lease renewal with immediate abort on lease loss
+ * - Per-task git worktree isolation & dirty-tree protection
+ * - Periodic offline outbox replay on reconnect
+ * - Safe graceful shutdown (`stop()`)
+ */
+export class WindowsDevWorkerRuntime {
+  public readonly client: WindowsDevWorkerClient;
+  private readonly heartbeatIntervalMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly leaseRenewIntervalMs: number;
+  private readonly leaseExtendSeconds: number;
+  private readonly maxConcurrentTasks: number;
+  private readonly baseRepoDir?: string;
+  private readonly worktreeParentDir?: string;
+  private readonly cleanupWorktreeOnSuccess: boolean;
+  private readonly executor?: DevWorkerTaskExecutor;
+  private readonly onHealthChange?: (state: "healthy" | "degraded", detail: string) => void;
+
+  private running = false;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private pollTimer?: ReturnType<typeof setInterval>;
+  private pollInProgress = false;
+  private readonly inFlightControllers = new Map<string, AbortController>();
+  private readonly inFlightPromises = new Set<Promise<void>>();
+  private healthState: "healthy" | "degraded" = "degraded";
+
+  constructor(
+    client: WindowsDevWorkerClient,
+    options: WindowsDevWorkerRuntimeOptions = {},
+  ) {
+    this.client = client;
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ??
+      Math.max(5_000, Math.floor((client.heartbeatTtlSeconds * 1000) / 2));
+    this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.leaseRenewIntervalMs = options.leaseRenewIntervalMs ?? 60_000;
+    this.leaseExtendSeconds = options.leaseExtendSeconds ?? DEFAULT_LEASE_EXTEND_SECONDS;
+    this.maxConcurrentTasks = Math.max(1, options.maxConcurrentTasks ?? 1);
+    this.baseRepoDir = options.baseRepoDir;
+    this.worktreeParentDir = options.worktreeParentDir;
+    this.cleanupWorktreeOnSuccess = options.cleanupWorktreeOnSuccess ?? true;
+    this.executor = options.executor;
+    this.onHealthChange = options.onHealthChange;
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  get activeTaskCount(): number {
+    return this.inFlightControllers.size;
+  }
+
+  get currentHealth(): "healthy" | "degraded" {
+    return this.healthState;
+  }
+
+  private setHealth(next: "healthy" | "degraded", detail: string): void {
+    if (this.healthState !== next) {
+      this.healthState = next;
+      this.onHealthChange?.(next, detail);
+    }
+  }
+
+  /**
+   * Reconciles persisted active leases on startup against CORE:
+   * - Expired local leases are discarded cleanly.
+   * - Unexpired local leases are renewed with CORE; if CORE reports invalid/expired/finished,
+   *   they are removed locally so no duplicate execution occurs.
+   */
+  async reconcileOnStart(): Promise<{
+    readonly resumed: readonly string[];
+    readonly discarded: readonly string[];
+  }> {
+    const { active, expired } = this.client.state.recoverOnRestart();
+    const resumed: string[] = [];
+    const discarded: string[] = expired.map((e) => e.taskId);
+
+    for (const item of active) {
+      try {
+        const renew = await this.client.renewLease(
+          item.taskId,
+          item.lease.lease_token,
+          this.leaseExtendSeconds,
+        );
+        if (renew.ok) {
+          resumed.push(item.taskId);
+        } else {
+          this.client.state.removeActiveTask(item.taskId);
+          discarded.push(item.taskId);
+        }
+      } catch (err) {
+        if (!isRetryableTransportError(err)) {
+          this.client.state.removeActiveTask(item.taskId);
+          discarded.push(item.taskId);
+        } else {
+          // Transient outage: keep active task persisted until reconnect.
+          resumed.push(item.taskId);
+        }
+      }
+    }
+    return { resumed, discarded };
+  }
+
+  async heartbeatTick(): Promise<boolean> {
+    try {
+      const hb = await this.client.sendHeartbeat({ online: true });
+      if (hb.ok && hb.online) {
+        this.setHealth("healthy", `heartbeat:${hb.host}:${hb.harness}`);
+        await this.client.flushOutbox();
+        return true;
+      }
+      this.setHealth("degraded", "heartbeat_rejected");
+      return false;
+    } catch (err) {
+      this.setHealth("degraded", err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  async pollOnce(): Promise<boolean> {
+    if (!this.running || this.pollInProgress) return false;
+    if (this.inFlightControllers.size >= this.maxConcurrentTasks) return false;
+    this.pollInProgress = true;
+    try {
+      await this.client.flushOutbox();
+      if (!this.client.isHeartbeatActive) {
+        const ok = await this.heartbeatTick();
+        if (!ok) return false;
+      }
+      const claimed = await this.client.claimNext();
+      if (!claimed.claimed || !claimed.record || !claimed.lease) {
+        return false;
+      }
+      const { record, lease, eligibility } = claimed;
+      if (eligibility && !eligibility.ok) {
+        if (eligibility.requiresApproval) {
+          await this.client.waitApproval(record.task_id, lease.lease_token, {
+            approvalTargetHash: sha256Hex(`${record.task_id}:${eligibility.reason}`),
+            reason: eligibility.reason,
+            nextStep: "owner_approval_required_before_execution",
+          });
+        } else {
+          await this.client.failTask(record.task_id, lease.lease_token, eligibility.reason, false);
+        }
+        return true;
+      }
+
+      const taskPromise = this.executeClaimedTask(record, lease).finally(() => {
+        this.inFlightPromises.delete(taskPromise);
+      });
+      this.inFlightPromises.add(taskPromise);
+      return true;
+    } catch (err) {
+      this.setHealth("degraded", err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      this.pollInProgress = false;
+    }
+  }
+
+  private async executeClaimedTask(
+    record: DelegationTaskRecord,
+    lease: DelegationLease,
+  ): Promise<void> {
+    const controller = new AbortController();
+    this.inFlightControllers.set(record.task_id, controller);
+    let leaseLost = false;
+    let worktreeDir: string | undefined;
+    let branch: string | undefined;
+
+    const stopRenew = this.client.startLeaseAutoRenew({
+      taskId: record.task_id,
+      leaseToken: lease.lease_token,
+      intervalMs: this.leaseRenewIntervalMs,
+      extendSeconds: this.leaseExtendSeconds,
+      onRenewError: (err) => {
+        if (!isRetryableTransportError(err)) {
+          leaseLost = true;
+          controller.abort();
+        }
+      },
+    });
+
+    try {
+      if (!this.executor) {
+        await this.client.waitApproval(record.task_id, lease.lease_token, {
+          approvalTargetHash: sha256Hex(`${record.task_id}:no_authorized_executor`),
+          reason: "executor_not_configured_or_hold",
+          nextStep: "configure_authorized_opencode_executor",
+        });
+        return;
+      }
+
+      if (this.baseRepoDir && this.worktreeParentDir) {
+        const created = TaskWorktreeRunner.createTaskWorktree({
+          baseRepoDir: this.baseRepoDir,
+          worktreeParentDir: this.worktreeParentDir,
+          taskId: record.task_id,
+          branchName: lease.worktree_branch ?? record.branch_or_worktree ?? undefined,
+        });
+        worktreeDir = created.worktreeDir;
+        branch = created.branch;
+      }
+
+      this.client.state.recordActiveTask({
+        taskId: record.task_id,
+        record,
+        lease,
+        worktreeDir,
+        branch,
+        stage: "executing",
+        updatedAtMs: Date.now(),
+      });
+
+      const outcome = await this.executor({
+        record,
+        lease,
+        worktreeDir,
+        branch,
+        model: record.selected_model ?? "",
+        effort: record.selected_effort ?? "low",
+        abortSignal: controller.signal,
+        reportProgress: async (percent: number) => {
+          if (leaseLost || controller.signal.aborted) return;
+          await this.client.reportProgress(record.task_id, lease.lease_token, percent);
+        },
+      });
+
+      if (leaseLost || controller.signal.aborted) {
+        this.client.state.removeActiveTask(record.task_id);
+        return;
+      }
+
+      if (outcome.status === "completed") {
+        await this.client.completeTask(record.task_id, lease.lease_token, {
+          artifactId: outcome.artifactId,
+          artifactTitle: outcome.artifactTitle,
+          contentRef: outcome.contentRef,
+          testEvidence: outcome.testEvidence,
+          actualQuotaRatio: outcome.actualQuotaRatio,
+        });
+        if (this.cleanupWorktreeOnSuccess && this.baseRepoDir && worktreeDir) {
+          TaskWorktreeRunner.cleanupTaskWorktree({
+            baseRepoDir: this.baseRepoDir,
+            worktreeDir,
+            force: false,
+          });
+        }
+      } else if (outcome.status === "waiting_approval") {
+        await this.client.waitApproval(record.task_id, lease.lease_token, {
+          approvalTargetHash: outcome.approvalTargetHash,
+          reason: outcome.reason,
+          nextStep: outcome.nextStep,
+        });
+      } else {
+        await this.client.failTask(
+          record.task_id,
+          lease.lease_token,
+          outcome.error,
+          outcome.retryable ?? true,
+        );
+      }
+    } catch (err) {
+      if (!leaseLost && !controller.signal.aborted) {
+        await this.client
+          .failTask(
+            record.task_id,
+            lease.lease_token,
+            err instanceof Error ? err.message : String(err),
+            true,
+          )
+          .catch(() => {});
+      } else {
+        this.client.state.removeActiveTask(record.task_id);
+      }
+    } finally {
+      stopRenew();
+      this.inFlightControllers.delete(record.task_id);
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    await this.reconcileOnStart();
+    await this.heartbeatTick();
+    this.heartbeatTimer = setInterval(() => {
+      void this.heartbeatTick();
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+    this.pollTimer = setInterval(() => {
+      void this.pollOnce();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref?.();
+  }
+
+  async waitForIdle(): Promise<void> {
+    await Promise.allSettled([...this.inFlightPromises]);
+  }
+
+  async stop(): Promise<void> {
+    if (!this.running) return;
+    this.running = false;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    for (const ctrl of this.inFlightControllers.values()) {
+      ctrl.abort();
+    }
+    await Promise.allSettled([...this.inFlightPromises]);
+    await this.client.flushOutbox().catch(() => {});
+    await this.client.sendHeartbeat({ online: false }).catch(() => {});
+    this.setHealth("degraded", "stopped");
   }
 }

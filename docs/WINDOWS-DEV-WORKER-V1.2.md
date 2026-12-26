@@ -1,78 +1,71 @@
-# Windows OpenCode — Formal Development Worker v1.2 Integration
+# Windows OpenCode — Formal Development Worker v1.2 & RC17 Rollout Readiness
 
 - **Date**: 2026-12-27
 - **Repository / Branch**: `naruru-1225/opencode-agy-client` (`windows/dev-worker-v1.2-20261227`)
-- **CORE Reference Contract**: `naruru-1225/CORE` (`feat/core-router-foundation-20261220` @ `0e12690ec9d55ea9e7cacd8c2767665c911670f0`)
+- **CORE Reference Contract**: `naruru-1225/CORE` (`feat/core-router-foundation-20261220` @ `0443bb61f8a15b7bf7ff51a391fd5f64d1ca4dc5`)
 - **Production Status**: **NOT applied to production RC16** (`2d4b185` / PID `35388` / Port `28894` preserved untouched). Opt-in via `core.devWorker.enabled: true`.
 
-## 1. Implementation Summary
+## 1. Persistent Worker Runtime (`src/dev-worker-v12.ts` & `src/index.ts`)
 
-- **`src/dev-worker-v12.ts`** (new):
-  - `WindowsDevWorkerClient`: formal v1.2 IPC worker reusing existing `CoreHttpClient` / `CoreIpcClient` (`core.ipc/v1.0` + Bearer auth):
-    - `sendHeartbeat()`: `delegation.heartbeat` with strict Windows host binding (`host: "windows"`, `harness: "opencode"`, `capabilities`, `ttl_seconds`). Rejects host spoofing locally and relies on CORE's `validate_client_host_binding`.
-    - `claimNext()`: `delegation.claim_next` with `worker_id`, `host: "windows"`, `harness: "opencode"`, `recipient: "opencode"`.
-    - `renewLease()` + `startLeaseAutoRenew()`: `delegation.renew_lease` for long-running tasks.
-    - `reportProgress()` / `waitApproval()` / `completeTask()` / `failTask()` / `cancelTask()`.
-  - `validateClaimedTaskEligibility()`:
-    - Verifies `target_host` (`windows` or `any`, rejects `mac`), `harness`, `required_capabilities`.
-    - Enforces **Luna-only** for Mofuta / CORE feature creation tasks (`isMofutaOrCoreCreationTask`) regardless of the model authoring this code.
-    - Rejects HOLD / forbidden models (`qwen`, `helium`, `claude`, `sonnet`, `opus`, `dots`, `busuke`).
-    - Flags autonomous `xhigh` / `max` Effort as `requiresApproval: true`.
-  - `TaskWorktreeRunner`:
-    - Creates per-task isolated git worktrees (`git worktree add -b task/...`).
-    - Executes real test commands, computes `log_sha256 = sha256(log_excerpt)`, commits on the task branch (`commit_sha`), collects `changed_files`, and builds cross-machine verifiable `content_ref` (`github:<owner>/<repo>@<commit_sha>` or `commit:<sha>`).
-    - **Cross-machine path safety**: strips Windows-local `repo_path` by default (`includeLocalRepoPath: false`) so remote Mac CORE never attempts to read Windows filesystem paths.
-    - Protects dirty/uncommitted worktrees by default on cleanup.
-  - `DevWorkerDurableState`:
-    - Atomic JSON persistence (temp file + rename) for active leases and offline outbox (`pendingOutbox` + `sentKeys`).
-    - `recoverOnRestart()`: resumes still-valid leases without duplicate claim and discards expired leases for CORE reclaim.
-    - `flushOutbox()`: FIFO idempotent replay on reconnect with deduplication via `idempotencyKey`.
-- **`src/index.ts`**:
-  - Opt-in initialization under `core.enabled === true && core.devWorker.enabled === true` (disabled by default; zero impact on RC16).
-  - On connect, if `delegation.heartbeat` is advertised, recovers local state, registers heartbeat, and flushes queued offline updates.
-- **`test/dev-worker-v12.test.ts`** (new):
-  - Covers all v1.2 constraints, durable state / offline outbox / restart recovery, isolated git worktree execution + evidence collection, and **real isolated CORE `0e12690` HTTP + Bearer E2E acceptance**.
+- **`WindowsDevWorkerRuntime`**:
+  - Periodic `delegation.heartbeat` & connection health monitoring (`healthy` / `degraded`).
+  - Startup reconciliation (`reconcileOnStart()`): recovers unexpired persisted leases via `renewLease()`, discards expired/finished leases cleanly without duplicate execution.
+  - Continuous `delegation.claim_next` polling (`pollOnce()`) with bounded concurrency (`maxConcurrentTasks`).
+  - Strict eligibility gate (`validateClaimedTaskEligibility()`): enforces `target_host` (`windows`/`any`, rejects `mac`), `harness`, `required_capabilities`, **Luna-only for Mofuta/CORE feature creation**, HOLD/forbidden model rejection (`qwen`, `helium`, `claude`, `dots`), and autonomous `xhigh`/`max` → `delegation.wait_approval`.
+  - Automatic lease renewal (`startLeaseAutoRenew()`) with immediate `AbortController.abort()` on lease loss (`FORBIDDEN`/expired) so work stops safely without committing on a lost lease.
+  - Per-task isolated git worktree (`TaskWorktreeRunner`), real test execution, commit, optional remote branch push (`pushRemote`), and dirty-tree protection on cleanup.
+  - Periodic offline outbox flush (`flushOutbox()`) with `idempotencyKey` deduplication.
+  - Safe graceful shutdown (`waitForIdle()` / `stop()`), wired into plugin `dispose()` in `src/index.ts` (sends `online: false` heartbeat on stop).
 
-## 2. Cross-Machine Artifact & Evidence Handoff (Mac Coordination Note)
+## 2. Cross-Host Artifact Verification (CORE `0443bb6` Aligned)
 
-- Because Mac CORE cannot read Windows local paths (`F:\...`), `WindowsDevWorkerClient` defaults to `includeLocalRepoPath: false` and sends:
-  - `content_ref`: `github:<owner>/<repo>@<commit_sha>` (or `commit:<commit_sha>`)
-  - `test_evidence`: `{ command, exit_code, passed_count, failed_count, artifact_digest, log_excerpt, log_sha256, changed_files, commit_sha }` (omitting `repo_path`).
-- This is **100% compatible with the frozen v1.2 contract** (`repo_path` is optional in `TestEvidence`).
-- **Optional future enhancement (non-breaking)**: if Mac CORE later wants to verify remote Windows commits directly via GitHub API / `git fetch`, `content_ref` (`github:<owner>/<repo>@<commit_sha>`) + `commit_sha` + `changed_files` already provide the exact coordinates without changing the v1.2 schema.
+- Never sends Windows local `repo_path` to remote Mac CORE (`includeLocalRepoPath: false` by default).
+- Sends full cross-host verifiable `TestEvidence`:
+  - `command`, `exit_code`, `passed_count`, `failed_count`
+  - `log_excerpt`, `log_sha256`
+  - `diff_excerpt`, `diff_sha256`
+  - `commit_sha`, `artifact_digest`, `changed_files`, `remote_ref` (e.g. `origin/task/<task_id>`)
+  - `content_ref` (`github:<owner>/<repo>@<commit_sha>`)
+- Verified in `test/dev-worker-v12.test.ts`: Windows worker pushes `task/t-crosshost-1` to a bare remote, completes via CORE `0443bb6` without `repo_path`, and an independent Mac-side clone (`mac-verify-repo`) verifies `git fetch` + `git cat-file -e <commit_sha>^{commit}` + `changed_files`.
 
 ## 3. Verification Results
 
 - **TypeScript**: `npm run typecheck` (`tsc --noEmit`) — **PASS** (exit 0).
-- **Focused v1.2 + Real Isolated CORE `0e12690` E2E**: `bun test test/dev-worker-v12.test.ts` — **5 pass / 0 fail** (60 `expect()` calls, 3.90s):
-  - Pre-heartbeat `claim_next` rejected (`host_offline:windows:opencode`)
-  - Host spoofing (`windows_opencode` → `host: "mac"`) rejected (`FORBIDDEN`)
-  - Valid Windows heartbeat registered (`authenticated_client_id: "windows_opencode"`)
-  - Windows (`t-win-dev`) & OS-agnostic (`t-any-indep`) claimed; Mac-only (`t-mac-only`) never claimed
-  - Forged lease token rejected (`FORBIDDEN`); valid `delegation.renew_lease` & `delegation.progress` passed
-  - `delegation.wait_approval` released lease without blocking `t-any-indep`
-  - Isolated git worktree small dev task (`greet.mjs` + `greet.test.mjs`) → real test execution → git commit → structured `TestEvidence` (`log_sha256`, `commit_sha`, `changed_files`, `github:...`) → `delegation.complete` returned `status: "completed"`
-  - Offline outbox queueing, restart recovery (valid lease kept, expired lease discarded), and deduplicated FIFO replay verified
-- **Mac CORE Connectivity Check (read-only)**:
-  - `https://mac-mini.tail15d30f.ts.net:8443/v1/rpc` (`rc10-b40d744`): reachable, `delegation.heartbeat` / `delegation.claim_next` / `delegation.renew_lease` / `delegation.wait_approval` are `false` (expected until Mac upgrades from RC10.1 to v1.2).
-- **Unverified / HOLD items (explicitly distinguished)**:
-  - Cross-machine live E2E against Mac-hosted isolated CORE v1.2: **PENDING** (Mac isolated server is on Mac loopback `127.0.0.1:18765`, not exposed via Tailscale; Mac production is still `rc10-b40d744`).
-  - Live external AI agent execution on Windows isolated profile: **HOLD** (production RC16 profile/credentials must not be reused or mutated, and Windows Gemini/Antigravity repair & Helium/Claude/Dots HOLDs are out of scope).
-- **Full RC16 Regression Suite**: see final report (0 regressions).
+- **Focused v1.2 + Real Isolated CORE `0443bb6` E2E**: `bun test test/dev-worker-v12.test.ts` — **6 pass / 0 fail** (74 `expect()` calls, `11.23s`).
+- **Full Regression Suite (Clean Host Run, Zero Relaxation)**: `bun test` — **538 pass / 0 fail** (88,903 `expect()` calls across 30 files, `74.84s`).
+  - Root cause of earlier 1-test timeout (`code-mode-host.test.ts` 5002ms vs 5000ms): CPU/I/O contention from running PowerShell isolated scripts concurrently with `bun test`. Without concurrent load, `code-mode-host.test.ts` completes in `2823ms` (no test timeout or assertion was relaxed).
 
-## 4. Rollout & Rollback (When Approved After Mac v1.2 Deployment)
+## 4. Real-Machine Integration Status & Explicit HOLDs
 
-1. Do **not** deploy until Mac CORE v1.2 (`delegation.heartbeat`, `delegation.claim_next`, `delegation.renew_lease`, `delegation.wait_approval`) is deployed and owner approves.
-2. Package into a new side-by-side vendor directory (`vendor\agy-client-0.8.0-rc17`), preserving RC16 / RC15 / RC14 and live SQLite DB.
-3. Enable opt-in in `opencode.json` under `core.devWorker`:
-   ```json
-   "devWorker": {
-     "enabled": true,
-     "workerId": "win-opencode-01",
-     "capabilities": ["git", "unittest", "node", "bun", "powershell"],
-     "heartbeatTtlSeconds": 300,
-     "githubRepoSlug": "naruru-1225/opencode-agy-client"
-   }
-   ```
-4. **Disable dev worker only**: set `core.devWorker.enabled: false` and restart backend via `OpenCode-RC14-Protected-Backend`.
-5. **Full rollback to RC16**: point `opencode.json` plugin path back to `vendor\agy-client-0.8.0-rc16\node_modules\opencode-agy-client` and restart backend (never overwrite live SQLite DB).
+- **Same-host real CORE `0443bb6` HTTP + Bearer E2E**: **PASS** (full lifecycle + cross-host bare remote clone verification).
+- **Cross-machine live Mac isolated CORE (`127.0.0.1:18765`)**: **PENDING OWNER TUNNEL / MAC RC11 ROLLOUT** — per Mac handoff §4 (`0443bb6`), Mac's isolated CORE binds strictly to Mac loopback `127.0.0.1:18765` and existing Tailscale Serve (`8443 -> 8765`) must not be modified without owner approval. Once the owner opens a temporary SSH tunnel (`ssh -L 18765:127.0.0.1:18765 <mac-tailscale-host>`) or deploys CORE RC11, Windows connects directly with zero code changes.
+- **Live External AI Agent Development Execution**: **HOLD** — production RC16 profile/credentials are not reused, and Windows Gemini/Antigravity repair & Helium/Claude/Dots/M09 HOLDs remain out of scope. Normal test execution is explicitly distinguished from live AI agent execution.
+
+## 5. RC17 Side-by-Side Rollout & RC16 Rollback (Owner Execution Only)
+
+> **Do not apply until Mac CORE RC11 (v1.2) is deployed and owner approves.**
+
+```powershell
+# 1) Pre-flight dry-run (RC17 target, RC16 rollback; preserves RC16/RC15/RC14 & live SQLite DB)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" `
+  -DryRun -EnableOperationReview `
+  -TargetTag rc17 -RollbackTag rc16 `
+  -ArtifactDir "F:\naruk\デスクトップ\app_dev\LLMDevelop\agy-client-rc17-artifact" `
+  -ExpectedCommit "<RC17_COMMIT_SHA>" `
+  -ExpectedSha256 "<RC17_TGZ_SHA256>"
+
+# 2) Side-by-side RC17 cutover (after owner approval)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" `
+  -EnableOperationReview `
+  -TargetTag rc17 -RollbackTag rc16 `
+  -ArtifactDir "F:\naruk\デスクトップ\app_dev\LLMDevelop\agy-client-rc17-artifact" `
+  -ExpectedCommit "<RC17_COMMIT_SHA>" `
+  -ExpectedSha256 "<RC17_TGZ_SHA256>"
+
+# 3) Opt-in devWorker in opencode.json (only after Mac CORE RC11 is live):
+#    "core": { ..., "devWorker": { "enabled": true, "workerId": "win-opencode-01", "githubRepoSlug": "naruru-1225/opencode-agy-client" } }
+
+# 4) Rollback to RC16 (live SQLite DB NOT overwritten)
+pwsh -NoProfile -File "F:\naruk\デスクトップ\app_dev\LLMDevelop\rc15-deployment\switch-to-rc15.ps1" `
+  -RollbackToPrevious -TargetTag rc17 -RollbackTag rc16
+```

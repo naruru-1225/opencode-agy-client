@@ -1,0 +1,75 @@
+{
+  "release": "windows-opencode-rc17",
+  "deployedAt": "2026-12-27T11:59:41.0514038+09:00",
+  "sourceCommit": "c416250ce725de33f459f03ac7570a20874a8753",
+  "acceptanceEvidenceCommit": "df8e6fffcb975ad6f6289f283414f533e71fa1ee",
+  "packageSha256": "27241928433cefac4daf5607fd810f7be750aa4730f08775eea6908b1ba9f9f9",
+  "packageBytes": 354262,
+  "packageFiles": 50,
+  "backendPort": 28894,
+  "backendListening": true,
+  "backendPids": [
+    28852
+  ],
+  "backupDir": "C:\\Users\\naruk\\.config\\opencode\\backup\\rc17-080-rollout-20261227-115851",
+  "holdsPreserved": [
+    "windows_real_ai_dev",
+    "claude",
+    "helium",
+    "dots",
+    "m09"
+  ],
+  "rollbackReady": true,
+  "rollbackTarget": "rc16",
+  "verification": {
+    "checkedAt": "2026-12-27T02:59:39.512Z",
+    "windows": {
+      "activePluginPath": "file:///C:/Users/naruk/.config/opencode/vendor/agy-client-0.8.0-rc17/node_modules/opencode-agy-client",
+      "opReviewEnabled": true,
+      "devWorkerEnabled": false,
+      "dpapiKeyExists": true,
+      "tokenFileExists": true,
+      "vendorsPreserved": {
+        "rc14": true,
+        "rc15": true,
+        "rc16": true,
+        "rc17": true
+      },
+      "sqliteIntegrity": "ok",
+      "sessionTable": null,
+      "sessionCount": null
+    },
+    "macCoreRc11": {
+      "endpointUrl": "https://mac-mini.tail15d30f.ts.net:8443/v1/rpc",
+      "serverVersion": "core.service/0.2.0-rc6",
+      "ready": true,
+      "schemaVersion": 4,
+      "healthyChecks": 12,
+      "totalChecks": 12,
+      "v12Caps": {
+        "heartbeat": true,
+        "claimNext": true,
+        "renewLease": true,
+        "waitApproval": true
+      },
+      "operationReview": {
+        "available": true,
+        "mode": "hybrid_direct",
+        "allowPrimaryComplete": true,
+        "enableFixedRuleFastpath": true,
+        "guardianPool": {
+          "max_workers": 2,
+          "created_workers": 1,
+          "connected_workers": 1,
+          "idle_workers": 1,
+          "pending_thread_cleanups": 0
+        },
+        "safetyPolicyDenyOk": true
+      },
+      "routerStatusOk": true,
+      "quotaSummaryOk": true,
+      "quotaObservedAt": "ok:buckets=6:at=2026-12-27T02:57:41.215010+00:00",
+      "memorySearchOk": true
+    }
+  }
+}

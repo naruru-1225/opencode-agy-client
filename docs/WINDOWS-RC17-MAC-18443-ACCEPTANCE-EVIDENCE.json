@@ -1,0 +1,72 @@
+{
+  "date": "2026-12-27T02:26:30.813Z",
+  "endpointUrl": "https://mac-mini.tail15d30f.ts.net:18443/v1/rpc",
+  "windowsCommit": "c416250ce725de33f459f03ac7570a20874a8753",
+  "coreCommit": "ddb9a85982ae57a2b57e1b57661d35c710401f0f",
+  "executionMode": "deterministic_isolated_acceptance_real_ai_HOLD",
+  "checks": {
+    "leaseCheck": {
+      "savedExpiresAt": "2026-12-27T02:49:50.702628+00:00",
+      "leaseStillValid": true,
+      "reclaimed": false
+    },
+    "completeWithMacGitMirror": {
+      "ok": true,
+      "taskId": "win-acc-any-1",
+      "status": "completed",
+      "commitSha": "5e1706a4ed9984cef13f62ad64a35b853476832c",
+      "remoteRef": "origin/test/win-acceptance-20261227",
+      "logSha256": "972811b964961268703ecddb46fa22c44c01feb8b04755ea997bbbcbfbd42ff9",
+      "diffSha256": "3e6028664fb27846c573a624e1ddf2f940684da8dfbea26d35d9664b510c9d85"
+    },
+    "offlineOutboxRecovery": {
+      "ok": true,
+      "taskId": "win-acc-wait-1",
+      "queuedWhileOffline": true,
+      "flush1": {
+        "delivered": 1,
+        "droppedPermanent": 0,
+        "remaining": 0
+      },
+      "flush2": {
+        "delivered": 0,
+        "droppedPermanent": 0,
+        "remaining": 0
+      }
+    },
+    "waitApprovalTransition": {
+      "ok": true,
+      "taskId": "win-acc-wait-1",
+      "targetHost": "windows",
+      "status": "waiting_approval"
+    },
+    "independentTaskContinuation": {
+      "ok": true,
+      "taskId": "win-acc-indep-1",
+      "targetHost": "windows",
+      "status": "completed"
+    },
+    "queueDrained": {
+      "claimed": false,
+      "reason": "quota_reserve_failed:quota_unusable:stale"
+    },
+    "claimedTasksNeverMacOnly": true,
+    "claimedSequence": [
+      {
+        "taskId": "win-acc-wait-1",
+        "targetHost": "windows",
+        "action": "wait_approval"
+      },
+      {
+        "taskId": "win-acc-indep-1",
+        "targetHost": "windows",
+        "action": "completed"
+      }
+    ],
+    "gracefulWorkerStop": {
+      "ok": true
+    },
+    "isolatedTokenRemoved": true
+  },
+  "ok": true
+}
